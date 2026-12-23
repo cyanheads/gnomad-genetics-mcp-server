@@ -11,9 +11,11 @@
 /wrangler.toml
 /biome.json
 /tsconfig*.json
+/.tsbuildinfo*
 /vitest.config.ts
 /tests/
 /coverage/
+/.vitest/
 /node_modules/.vitest-cache/
 /src/
 /scripts/

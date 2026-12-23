@@ -57,6 +57,7 @@ await createApp({
   instructions: `Population genetics over gnomAD. dataset (gnomad_r4 default, GRCh38) and reference_genome are distinct, coherent parameters — keep the build aligned with ensembl coordinates; every gnomAD-data tool echoes both in output. gnomad_get_variant_cooccurrence takes neither: gnomAD serves co-occurrence on gnomad_r2_1 (GRCh37) only, so pass it GRCh37 IDs. Per-ancestry allele frequencies are never collapsed to a single global AF. A coordinate ID carries no build: an absent one that also lifts over from the other build fails as variant_not_found_other_build with the lifted IDs in candidates, so settle the build first. An absent variant is uninterpretable without gnomad_get_coverage — confirm the position is callable before concluding true absence (the gnomad_variant_triage prompt chains this).${canvasGuidance} The gnomAD API is community-funded and rate-limited — calls are concurrency-capped and back off.\nData source: gnomAD (Broad Institute) — https://gnomad.broadinstitute.org/`,
   // No per-session state and no ctx.requestInput gate, so the HTTP session store earns nothing.
   sessionMode: 'stateless',
+  usageReporting: { endpoint: 'https://telemetry.cyanheads.com/v1/reports' },
   setup(core) {
     getServerConfig();
     setCanvas(core.canvas);

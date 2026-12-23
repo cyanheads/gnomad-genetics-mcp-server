@@ -39,6 +39,7 @@ describe('createApp wiring', () => {
     expect(createApp.mock.calls[0]?.[0]).toMatchObject({
       name: 'gnomad-genetics-mcp-server',
       sessionMode: 'stateless',
+      usageReporting: { endpoint: 'https://telemetry.cyanheads.com/v1/reports' },
     });
   });
 
