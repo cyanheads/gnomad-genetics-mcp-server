@@ -863,7 +863,7 @@ describe('upstream request counts behind the contract', () => {
   it.each([
     ['HTTP 503', always({ status: 503, text: 'Service Unavailable' }), 4],
     ['a body stream reset', always('reset-body'), 4],
-    ['a stalled body', always('stalled-body'), 2],
+    ['a stalled body', always('stalled-body'), 1],
     ['HTTP 403', always({ status: 403, text: 'Forbidden' }), 1],
     ['out-of-domain constraint metrics', always(OUT_OF_DOMAIN_CONSTRAINT), 1],
     ['an unknown mitochondrial constraint type', always(UNKNOWN_MITOCHONDRIAL_CONSTRAINT), 1],

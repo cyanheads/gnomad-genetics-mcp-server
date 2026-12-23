@@ -7,6 +7,7 @@
 
 import { z } from '@cyanheads/mcp-ts-core';
 import { normalizeEnv, parseEnvConfig } from '@cyanheads/mcp-ts-core/config';
+import { UPSTREAM_CALL_BUDGET_MS } from '@/services/upstream-deadline.js';
 
 /**
  * Dataset identifiers accepted wherever `dataset` is taken: gnomAD's whole
@@ -44,8 +45,8 @@ const ServerConfigSchema = z.object({
     .number()
     .int()
     .positive()
-    .default(30_000)
-    .describe('Per-request timeout against the GraphQL endpoint, in milliseconds.'),
+    .default(UPSTREAM_CALL_BUDGET_MS)
+    .describe('Per-attempt timeout against gnomAD and NCBI endpoints, in milliseconds.'),
   maxConcurrency: z.coerce
     .number()
     .int()

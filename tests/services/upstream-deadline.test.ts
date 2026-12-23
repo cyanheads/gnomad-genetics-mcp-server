@@ -152,7 +152,113 @@ describe('upstream call deadlines', () => {
       });
       expect(JSON.stringify(result.content)).toContain('wait a few seconds');
       expect(JSON.stringify(result)).not.toContain('retry_deadline_exceeded');
-      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(fetch).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  // https://github.com/cyanheads/gnomad-genetics-mcp-server/issues/85
+  it('completes a cold gnomAD reply arriving at 38 s TTFB + 1.5 s body on attempt 1 under default config', async () => {
+    const encoder = new TextEncoder();
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(resolve, 38_000);
+        init?.signal?.addEventListener(
+          'abort',
+          () => {
+            clearTimeout(timer);
+            reject(init.signal?.reason);
+          },
+          { once: true },
+        );
+      });
+      return new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            const timer = setTimeout(() => {
+              controller.enqueue(encoder.encode('{"data":{"gene":null}}'));
+              controller.close();
+            }, 1_500);
+            init?.signal?.addEventListener(
+              'abort',
+              () => {
+                clearTimeout(timer);
+                controller.error(init.signal?.reason);
+              },
+              { once: true },
+            );
+          },
+        }),
+      );
+    });
+    const svc = new GnomadService(getServerConfig());
+    const call = svc.getGeneConstraint('TTN', dataset, context());
+    await vi.advanceTimersByTimeAsync(39_500);
+    expect(await call).toBeNull();
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  // https://github.com/cyanheads/gnomad-genetics-mcp-server/issues/85
+  it('honors an explicit lower requestTimeoutMs override and retries within 45 s on GnomadService', async () => {
+    let attempts = 0;
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      attempts += 1;
+      if (attempts === 1) return pending(init?.signal);
+      return new Response('{"data":{"gene":null}}');
+    });
+    const svc = new GnomadService({ ...getServerConfig(), requestTimeoutMs: 10_000 });
+    const call = svc.getGeneConstraint('TTN', dataset, context());
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(await call).toBeNull();
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  // https://github.com/cyanheads/gnomad-genetics-mcp-server/issues/85
+  it('honors an explicit lower requestTimeoutMs override and retries within 45 s on ClinVarService', async () => {
+    let attempts = 0;
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      attempts += 1;
+      if (attempts === 1) return pending(init?.signal);
+      return new Response('{"esearchresult":{"count":"0","idlist":[]}}');
+    });
+    const svc = new ClinVarService({ ...getServerConfig(), requestTimeoutMs: 10_000 });
+    const call = svc.searchGene('PCSK9', {}, context());
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(await call).toMatchObject({ rows: [], totalFound: 0 });
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  // https://github.com/cyanheads/gnomad-genetics-mcp-server/issues/85
+  it.each([
+    ['HTTP 503', () => new Response('Service Unavailable', { status: 503 })],
+    ['HTTP 429', () => new Response('Too Many Requests', { status: 429 })],
+    [
+      'body reset',
+      () =>
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.error(new TypeError('connection reset'));
+            },
+          }),
+        ),
+    ],
+    [
+      'GraphQL Service overloaded',
+      () => new Response('{"errors":[{"message":"Service overloaded"}],"data":null}'),
+    ],
+  ])(
+    'still retries fast transient %s up to 4 attempts within 45 s under default config',
+    async (_label, reply) => {
+      const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => reply());
+      const svc = new GnomadService(getServerConfig());
+      let outcome: unknown;
+      const call = svc.getGeneConstraint('PCSK9', dataset, context()).catch((error) => {
+        outcome = error;
+      });
+      await vi.advanceTimersByTimeAsync(30_000);
+      await call;
+      expect(outcome).toMatchObject({ data: { reason: 'upstream_unavailable' } });
+      expect(fetch).toHaveBeenCalledTimes(4);
     },
   );
 

@@ -18,6 +18,7 @@ import {
   isClampLimitsEnabled,
   resetServerConfig,
 } from '@/config/server-config.js';
+import { UPSTREAM_CALL_BUDGET_MS } from '@/services/upstream-deadline.js';
 
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -97,5 +98,24 @@ describe('GNOMAD_DATASETS', () => {
   it('rejects an unknown GNOMAD_DEFAULT_DATASET by name', () => {
     vi.stubEnv('GNOMAD_DEFAULT_DATASET', 'gnomad_r4_non_cancer');
     expect(() => getServerConfig()).toThrow(/GNOMAD_DEFAULT_DATASET/);
+  });
+});
+
+// https://github.com/cyanheads/gnomad-genetics-mcp-server/issues/85
+describe('requestTimeoutMs', () => {
+  it('defaults to UPSTREAM_CALL_BUDGET_MS (45_000)', () => {
+    vi.stubEnv('GNOMAD_REQUEST_TIMEOUT_MS', undefined);
+    expect(getServerConfig().requestTimeoutMs).toBe(UPSTREAM_CALL_BUDGET_MS);
+    expect(getServerConfig().requestTimeoutMs).toBe(45_000);
+  });
+
+  it('honors an explicit GNOMAD_REQUEST_TIMEOUT_MS override', () => {
+    vi.stubEnv('GNOMAD_REQUEST_TIMEOUT_MS', '10000');
+    expect(getServerConfig().requestTimeoutMs).toBe(10_000);
+  });
+
+  it('rejects a non-positive GNOMAD_REQUEST_TIMEOUT_MS by name', () => {
+    vi.stubEnv('GNOMAD_REQUEST_TIMEOUT_MS', '0');
+    expect(() => getServerConfig()).toThrow(/GNOMAD_REQUEST_TIMEOUT_MS/);
   });
 });
