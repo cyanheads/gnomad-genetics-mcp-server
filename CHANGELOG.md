@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.6.2](changelog/0.6.x/0.6.2.md) — 2026-12-23
+
+Site-level read-depth coverage on gnomad_get_variant and gnomad://variant, streamed gnomad_list_gene_variants queries, 45 s default request timeout, per-release region_too_large spans, and opt-in usage reports.
+
 ## [0.6.1](changelog/0.6.x/0.6.1.md) — 2026-11-25
 
 gnomad_list_gene_variants gains an opt-in populations input for per-ancestry counts and frequencies and a gene on every row; tool-definition text is trimmed so each caveat is stated once per tool; every upstream request sends a User-Agent; a call cancelled before staging no longer mints an empty canvas.

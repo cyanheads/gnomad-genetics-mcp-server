@@ -1,6 +1,6 @@
 # gnomad-genetics-mcp-server - Directory Structure
 
-Generated on: 2026-11-25 09:13:50
+Generated on: 2026-12-23 20:15:20
 
 ```text
 gnomad-genetics-mcp-server/
@@ -178,7 +178,8 @@ gnomad-genetics-mcp-server/
 │   │   │   ├── gnomad-service.ts
 │   │   │   ├── identifier-normalization.ts
 │   │   │   ├── queries.ts
-│   │   │   └── types.ts
+│   │   │   ├── types.ts
+│   │   │   └── variant-list-stream.ts
 │   │   ├── canvas-accessor.ts
 │   │   ├── upstream-deadline.ts
 │   │   ├── upstream-error.ts
@@ -207,8 +208,10 @@ gnomad-genetics-mcp-server/
 │   │   ├── gnomad-faf-gene-lists.live.json.gz
 │   │   ├── gnomad-faf.live.json
 │   │   ├── gnomad-list-populations.live.json
+│   │   ├── gnomad-region-too-large.live.json
 │   │   ├── gnomad-subsets.live.json
 │   │   ├── gnomad-variant-clinvar-error.live.json
+│   │   ├── gnomad-variant-coverage.live.json
 │   │   └── pcsk9-gene-variants.live.json
 │   ├── fuzz/
 │   │   └── identifiers-and-responses.fuzz.test.ts
@@ -222,6 +225,7 @@ gnomad-genetics-mcp-server/
 │   │   ├── live-cooccurrence.ts
 │   │   ├── live-faf.ts
 │   │   ├── live-subsets.ts
+│   │   ├── live-variant-coverage.ts
 │   │   ├── minimal-variant.ts
 │   │   └── worker-resource-read.ts
 │   ├── integration/
@@ -250,7 +254,8 @@ gnomad-genetics-mcp-server/
 │   │   ├── upstream-deadline.test.ts
 │   │   ├── upstream-error.test.ts
 │   │   ├── upstream-leak.e2e.test.ts
-│   │   └── upstream-user-agent.test.ts
+│   │   ├── upstream-user-agent.test.ts
+│   │   └── variant-list-stream.test.ts
 │   ├── smoke/
 │   │   └── tool-surface.smoke.test.ts
 │   ├── tools/
@@ -292,6 +297,7 @@ gnomad-genetics-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 
