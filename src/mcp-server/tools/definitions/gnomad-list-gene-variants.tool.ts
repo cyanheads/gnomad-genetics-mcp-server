@@ -21,6 +21,7 @@ import { CanvasIdSchema, type ColumnSchema } from '@cyanheads/mcp-ts-core/canvas
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { isCanvasEnabled } from '@/config/server-config.js';
+import { getCanvas } from '@/services/canvas-accessor.js';
 import { getGnomadService, listRowFafField } from '@/services/gnomad/gnomad-service.js';
 import {
   type AnnotatedGeneVariantRow,
@@ -52,11 +53,13 @@ const TABLE_NAME = 'gene_variants';
 const STAGING_CHARS = 14_000;
 
 /**
- * Rows per page. At the cap a page of real TTN rows (gnomad_r4, November 2026)
+ * Rows per page. At the cap a page of real TTN rows (gnomad_r4, 112,412 rows)
  * is 1.36 MB of structuredContent and 0.74 MB of content[] in the default shape,
  * 1.65 MB and 0.89 MB with annotations, and 2.62 MB and 1.38 MB with
- * populations, whose 85.6 MB reply (45.0 MB in the default shape) peaks the
- * server process at about 1.7 GB RSS (0.9 GB in the default shape).
+ * populations. With incremental stream parsing and streaming DuckDB staging,
+ * TTN's 85.6 MB `populations` reply peaks around 405 MB max RSS (~296 MB
+ * footprint) at offset 0 (with full staging) and ~218 MB max RSS (~165 MB
+ * footprint) at offset 3000 (page slice only).
  */
 const LIMIT: CountLimit = { tool: 'gnomad_list_gene_variants', default: 25, cap: 3_000 };
 
@@ -318,7 +321,7 @@ export const gnomadListGeneVariants = tool('gnomad_list_gene_variants', {
     )
       .optional()
       .describe(
-        'Genomic region chrom-start-stop (1-based inclusive, e.g. 1-55039447-55064852) on chromosome 1–22, X, or Y with an optional chr prefix, spanning (stop − start) under 2,500,000 bp and holding at most ~30,000 variants.',
+        'Genomic region chrom-start-stop (1-based inclusive, e.g. 1-55039447-55064852) on chromosome 1–22, X, or Y with an optional chr prefix, spanning (stop − start) under 2,500,000 bp and holding at most ~30,000 variants (~25–50 kb on gnomad_r4).',
       ),
     consequence_class: z
       .enum(CONSEQUENCE_CLASSES)
@@ -475,7 +478,7 @@ export const gnomadListGeneVariants = tool('gnomad_list_gene_variants', {
       code: JsonRpcErrorCode.ValidationError,
       when: 'The region spans 2,500,000 bp or more, or holds more variants (~30,000) than gnomAD lists at once.',
       recovery:
-        'Narrow the region to a span (stop − start) under 2,500,000 bp holding at most ~30,000 variants, or split it into consecutive sub-regions and list each one.',
+        'Narrow the region to a span (stop − start) under 2,500,000 bp holding at most ~30,000 variants, or split it into consecutive sub-regions and list each one: ~25–50 kb on gnomad_r4 and gnomad_r4_non_ukb (halve again in dense loci), ~50–100 kb on gnomad_r3 and its subsets, ~250 kb on gnomad_r2_1 and its subsets, or under 2,500,000 bp on exac.',
       thrownBy: 'service',
     },
     {
@@ -561,49 +564,94 @@ export const gnomadListGeneVariants = tool('gnomad_list_gene_variants', {
     };
     const annotations = input.annotations === true;
     const populations = input.populations === true;
-
-    // passOnly picks each row's counts in the service; the QC-failed rows are dropped below.
-    const matched = await svc.listGeneVariants(
-      target,
-      {
-        annotations,
-        consequenceClass: input.consequence_class,
-        lofConfidence: input.lof_confidence,
-        maxAf: input.max_af,
-        maxFaf: input.max_faf,
-        passOnly: input.pass_only === true,
-        populations,
-      },
-      dsCtx,
-      ctx,
-    );
-    // Counted over every match before pass_only, so the count survives the drop.
-    const qcFiltered = matched.filter((row) => row.qc_status === 'filtered').length;
-    const rows = input.pass_only ? matched.filter((row) => row.qc_status === 'pass') : matched;
+    const countUntestedFaf = input.max_faf != null && listRowFafField(dsCtx) != null;
+    // Each call's own shape, so a reused canvas_id's table never keeps a previous call's columns.
+    const schema =
+      input.offset === 0 && getCanvas() != null
+        ? [
+            ...(annotations ? ANNOTATED_TABLE_SCHEMA : TABLE_SCHEMA),
+            ...(populations ? groupTableColumns(LIST_ROW_GROUPS[dsCtx.parent]) : []),
+          ]
+        : undefined;
 
     /**
-     * Only offset 0 stages. gnomAD lists the target whole, so a later page
-     * re-fetches the same rows, and staging them again would rewrite the table
-     * the first page staged, or acquire a fresh canvas for every page.
+     * Stream rows straight into staging (at offset 0 when canvas is on) or into
+     * the requested `offset..offset + limit` page window while holding the
+     * service concurrency semaphore slot. passOnly selects counts in the
+     * service; QC-failed rows are counted in qcFiltered first, then dropped.
      */
-    const staged =
-      input.offset === 0
-        ? await stageRows({
-            rows,
-            canvasId: input.canvas_id,
-            tableName: TABLE_NAME,
-            // Each call's own shape, so a reused canvas_id's table never keeps a previous call's columns.
-            schema: [
-              ...(annotations ? ANNOTATED_TABLE_SCHEMA : TABLE_SCHEMA),
-              ...(populations ? groupTableColumns(LIST_ROW_GROUPS[dsCtx.parent]) : []),
-            ],
-            previewChars: STAGING_CHARS,
-            ctx,
-          })
-        : undefined;
-    const preview = rows.slice(input.offset, input.offset + limit);
+    const { staged, preview, matchedCount, qcFiltered, total, untestedFaf } =
+      await svc.consumeGeneVariants(
+        target,
+        {
+          annotations,
+          consequenceClass: input.consequence_class,
+          lofConfidence: input.lof_confidence,
+          maxAf: input.max_af,
+          maxFaf: input.max_faf,
+          passOnly: input.pass_only === true,
+          populations,
+        },
+        dsCtx,
+        ctx,
+        async (matchedStream) => {
+          let matchedCount = 0;
+          let qcFiltered = 0;
+          let total = 0;
+          let untestedFaf = 0;
+
+          async function* keptRows(): AsyncGenerator<GeneVariantRow> {
+            for await (const row of matchedStream) {
+              matchedCount += 1;
+              if (row.qc_status === 'filtered') {
+                qcFiltered += 1;
+                if (input.pass_only) continue;
+              }
+              total += 1;
+              if (countUntestedFaf && row.faf95_max == null) untestedFaf += 1;
+              yield row;
+            }
+          }
+
+          if (schema) {
+            const staged = await stageRows({
+              rows: keptRows(),
+              canvasId: input.canvas_id,
+              tableName: TABLE_NAME,
+              schema,
+              previewChars: STAGING_CHARS,
+              previewLimit: limit,
+              ctx,
+            });
+            return {
+              staged,
+              preview: staged.preview,
+              matchedCount,
+              qcFiltered,
+              total,
+              untestedFaf,
+            };
+          }
+
+          const preview: GeneVariantRow[] = [];
+          for await (const row of keptRows()) {
+            const index = total - 1;
+            if (index >= input.offset && preview.length < limit) {
+              preview.push(row);
+            }
+          }
+          return {
+            staged: undefined,
+            preview,
+            matchedCount,
+            qcFiltered,
+            total,
+            untestedFaf,
+          };
+        },
+      );
     const end = input.offset + preview.length;
-    const nextOffset = end < rows.length ? end : null;
+    const nextOffset = end < total ? end : null;
 
     /**
      * ctx.enrich.notice is last-wins, so every part is collected here and
@@ -613,17 +661,17 @@ export const gnomadListGeneVariants = tool('gnomad_list_gene_variants', {
     const notices: string[] = [];
     if (clamped) notices.push(clamped);
     const scope = targetScope(target, filters);
-    if (matched.length === 0) {
+    if (matchedCount === 0) {
       notices.push(`No variants in ${scope}. Broaden the filters.`);
-    } else if (rows.length === 0) {
+    } else if (total === 0) {
       notices.push(
         `All ${qcFiltered} variant(s) in ${scope} failed gnomAD QC in every callset carrying them, so pass_only dropped them. Omit pass_only to list them with their exome_filters and genome_filters.`,
       );
     } else if (qcFiltered > 0) {
       notices.push(
         input.pass_only
-          ? `pass_only dropped ${qcFiltered} of ${matched.length} matching variant(s) that failed gnomAD QC in every callset carrying them.`
-          : `${qcFiltered} of ${matched.length} matching variant(s) failed gnomAD QC in every callset carrying them (qc_status "filtered"; gnomAD's browser hides these by default); exome_filters and genome_filters name the filters. ${qcFiltered === matched.length ? 'None passed, so pass_only: true would return no rows.' : 'Pass pass_only: true to drop them.'}`,
+          ? `pass_only dropped ${qcFiltered} of ${matchedCount} matching variant(s) that failed gnomAD QC in every callset carrying them.`
+          : `${qcFiltered} of ${matchedCount} matching variant(s) failed gnomAD QC in every callset carrying them (qc_status "filtered"; gnomAD's browser hides these by default); exome_filters and genome_filters name the filters. ${qcFiltered === matchedCount ? 'None passed, so pass_only: true would return no rows.' : 'Pass pass_only: true to drop them.'}`,
       );
     }
     if (input.max_faf != null) {
@@ -631,22 +679,21 @@ export const gnomadListGeneVariants = tool('gnomad_list_gene_variants', {
         notices.push(
           `${dsCtx.dataset} list rows carry no filtering allele frequency (faf95_max is null on every row), so max_faf filtered no variant.`,
         );
-      } else if (rows.length > 0) {
-        const untested = rows.filter((row) => row.faf95_max == null).length;
+      } else if (total > 0) {
         notices.push(
-          `max_faf could not test ${untested} of the ${rows.length} variant(s) it kept: gnomAD reports no filtering allele frequency for them (faf95_max null), so judge them by af.`,
+          `max_faf could not test ${untestedFaf} of the ${total} variant(s) it kept: gnomAD reports no filtering allele frequency for them (faf95_max null), so judge them by af.`,
         );
       }
     }
 
-    if (rows.length > 0 && input.offset >= rows.length) {
+    if (total > 0 && input.offset >= total) {
       notices.push(
-        `offset ${input.offset} is past the end of the ${rows.length} matching variant(s); use an offset below ${rows.length}.`,
+        `offset ${input.offset} is past the end of the ${total} matching variant(s); use an offset below ${total}.`,
       );
     } else if (nextOffset != null && !staged?.table_name) {
       // A staged table already reaches every row, so only a page without one names the next offset.
       notices.push(
-        `Showing variants ${input.offset + 1}–${end} of ${rows.length}; continue with offset=${nextOffset} for the next page.`,
+        `Showing variants ${input.offset + 1}–${end} of ${total}; continue with offset=${nextOffset} for the next page.`,
       );
     }
     if (staged?.table_name) {
@@ -664,7 +711,7 @@ export const gnomadListGeneVariants = tool('gnomad_list_gene_variants', {
       canvas_id: staged?.canvas_id ?? '',
       table_name: staged?.table_name ?? '',
       spilled: staged?.spilled ?? false,
-      total: rows.length,
+      total,
       truncated: nextOffset != null,
       next_offset: nextOffset,
       qc_filtered: qcFiltered,

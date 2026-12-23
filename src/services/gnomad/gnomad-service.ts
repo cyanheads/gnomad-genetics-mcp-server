@@ -12,7 +12,12 @@ import { type Context, z } from '@cyanheads/mcp-ts-core';
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
 import { McpError, notFound, validationError } from '@cyanheads/mcp-ts-core/errors';
 import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
-import { fetchWithTimeout, requestContextService, withRetry } from '@cyanheads/mcp-ts-core/utils';
+import {
+  defaultIsTransient,
+  fetchWithTimeout,
+  requestContextService,
+  withRetry,
+} from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig, type ServerConfig } from '@/config/server-config.js';
 import { remainingBudget, UPSTREAM_CALL_BUDGET_MS } from '@/services/upstream-deadline.js';
 import {
@@ -45,7 +50,6 @@ import {
   type AnnotatedGeneVariantRow,
   type CallsetRecord,
   type ConsequenceClass,
-  type ConsequenceTranscript,
   type ConstraintRelease,
   type CooccurrenceCounts,
   type CoverageSummary,
@@ -54,7 +58,7 @@ import {
   type GeneConstraint,
   type GeneVariantRow,
   type GenomeTarget,
-  type GroupColumns,
+  type GroupColumn,
   type InSilicoPredictor,
   isCanonicalAncestry,
   type JointPopulationFreq,
@@ -68,7 +72,13 @@ import {
   type ReferenceGenome,
   type VariantCooccurrence,
   type VariantRecord,
+  type VariantTrackCoverage,
 } from './types.js';
+import {
+  type RawListVariantT,
+  streamVariantList,
+  type VariantListFeatureMeta,
+} from './variant-list-stream.js';
 
 /** Effective dataset, its parent release, and its build, after derivation and coherence validation. */
 export interface DatasetContext {
@@ -416,11 +426,6 @@ const RawFaf95 = z
   .object({ popmax: z.number().nullable(), popmax_population: z.string().nullable() })
   .nullish();
 
-/** gnomAD's list-row FAF summary: `faf95_max` the value, `faf95_max_gen_anc` its group; read as RawFaf95. */
-const RawFafmax = z
-  .object({ faf95_max: z.number().nullable(), faf95_max_gen_anc: z.string().nullable() })
-  .nullish();
-
 const RawSeqData = z
   .object({
     ac: z.number().nullable(),
@@ -442,6 +447,36 @@ const RawSeqData = z
  * null.
  */
 const RawJointData = RawSeqData.unwrap().omit({ af: true, filters: true }).nullish();
+
+const RawCoverageBin = z.object({
+  pos: z.number().nullable(),
+  mean: z.number().nullable(),
+  median: z.number().nullable(),
+  over_1: z.number().nullable(),
+  over_5: z.number().nullable(),
+  over_10: z.number().nullable(),
+  over_15: z.number().nullable(),
+  over_20: z.number().nullable(),
+  over_25: z.number().nullable(),
+  over_30: z.number().nullable(),
+  over_50: z.number().nullable(),
+  over_100: z.number().nullable(),
+});
+
+const RawVariantTrackCoverage = RawCoverageBin.omit({ pos: true }).nullable();
+
+/**
+ * Single-position coverage on a variant record: null for unsupported tracks
+ * (gnomad_r3 exome, exac genome), an all-null object when a site is absent from
+ * a track's coverage table, and absent on a reply to a document that predates
+ * its selection.
+ */
+const RawVariantCoverage = z
+  .object({
+    exome: RawVariantTrackCoverage,
+    genome: RawVariantTrackCoverage,
+  })
+  .nullish();
 
 const RawVariant = z
   .object({
@@ -492,6 +527,7 @@ const RawVariant = z
     in_silico_predictors: z
       .array(z.object({ id: z.string(), value: z.string().nullable() }))
       .nullable(),
+    coverage: RawVariantCoverage,
   })
   .nullable();
 
@@ -641,109 +677,6 @@ function parseConstraint<T>(schema: z.ZodType<T>, raw: unknown): T | null {
   return parsed.data;
 }
 
-const RawListSeqData = z
-  .object({
-    ac: z.number().nullable(),
-    an: z.number().nullable(),
-    af: z.number().nullable(),
-    homozygote_count: z.number().nullable(),
-    /** Absent reads as null, as on a reply to a document that predates its selection. */
-    hemizygote_count: z.number().nullish(),
-    filters: RawFilters,
-    /** Each FAF field is absent on a dataset whose list document does not include it (listRowFafField). */
-    faf95: RawFaf95,
-    fafmax: RawFafmax,
-    /**
-     * The record's genetic-ancestry groups, plus `id: ""` holding its totals:
-     * absent from a default request's reply, and from a record whose groups
-     * set no row on the dataset (listRowPopulations).
-     */
-    populations: z.array(RawPopulation.pick({ id: true, ac: true, an: true })).nullish(),
-  })
-  .nullable();
-
-const RawListVariant = z.object({
-  variant_id: z.string(),
-  /**
-   * The gene of transcript_id, selected on region rows only: absent from every
-   * gene and transcript row, and read as null wherever absent. Null for a row
-   * without a transcript consequence.
-   */
-  gene_id: z.string().nullish(),
-  gene_symbol: z.string().nullish(),
-  consequence: z.string().nullable(),
-  /** Null for a variant with no transcript consequence (intergenic); absent reads as null. */
-  transcript_id: z.string().nullish(),
-  /**
-   * LOFTEE on transcript_id. lof absent reads as null, as on a reply to a
-   * document that predates its selection; the rest are absent from every reply
-   * to a request without `annotations`.
-   */
-  lof: z.string().nullish(),
-  hgvsc: z.string().nullish(),
-  hgvsp: z.string().nullish(),
-  lof_filter: z.string().nullish(),
-  lof_flags: z.string().nullish(),
-  rsids: z.array(z.string()).nullish(),
-  flags: z.array(z.string()).nullable(),
-  exome: RawListSeqData,
-  genome: RawListSeqData,
-  /**
-   * The joint totals, `fafmax`, and groups only (see RawJointData): gnomAD's
-   * list joint type has no `faf95`. Absent reads as null.
-   */
-  joint: RawListSeqData.unwrap().omit({ af: true, filters: true, faf95: true }).nullish(),
-});
-
-const RawFeatureVariants = z.object({
-  chrom: z.string(),
-  variants: z.array(RawListVariant).nullable(),
-});
-
-/**
- * A gene's list also carries the gene's ID and symbol, which every row takes,
- * and its primary transcripts. The ID and symbol are non-null in gnomAD's
- * schema, the primary transcripts nullable (no MANE Select on GRCh37); each
- * absent field reads as null, as on a reply to a document that predates its
- * selection.
- */
-const RawGeneVariants = RawFeatureVariants.extend({
-  gene_id: z.string().nullish(),
-  symbol: z.string().nullish(),
-  canonical_transcript_id: z.string().nullish(),
-  mane_select_transcript: z.object({ ensembl_id: z.string() }).nullish(),
-});
-
-/** A transcript's list also carries its gene, which every row takes; absent reads as null, as on RawGeneVariants. */
-const RawTranscriptVariants = RawFeatureVariants.extend({
-  gene_id: z.string().nullish(),
-  gene: z.object({ symbol: z.string() }).nullish(),
-});
-
-const VariantListResponse = z.object({
-  gene: RawGeneVariants.nullable().optional(),
-  transcript: RawTranscriptVariants.nullable().optional(),
-  region: z
-    .object({ variants: z.array(RawListVariant).nullable() })
-    .nullable()
-    .optional(),
-});
-
-const RawCoverageBin = z.object({
-  pos: z.number().nullable(),
-  mean: z.number().nullable(),
-  median: z.number().nullable(),
-  over_1: z.number().nullable(),
-  over_5: z.number().nullable(),
-  over_10: z.number().nullable(),
-  over_15: z.number().nullable(),
-  over_20: z.number().nullable(),
-  over_25: z.number().nullable(),
-  over_30: z.number().nullable(),
-  over_50: z.number().nullable(),
-  over_100: z.number().nullable(),
-});
-
 const RawCoverage = z
   .object({
     exome: z.array(RawCoverageBin).nullable().optional(),
@@ -869,8 +802,35 @@ export type ClinvarVariantIds =
   | { status: 'gene_not_found' }
   | { status: 'unavailable' };
 
-type RawListVariantT = z.infer<typeof RawListVariant>;
 type RawCoverageBinT = z.infer<typeof RawCoverageBin>;
+type RawVariantTrackCoverageT = NonNullable<z.infer<typeof RawVariantTrackCoverage>>;
+
+/**
+ * Normalize one variant coverage track. Collapses both upstream `null`
+ * (unsupported tracks: gnomad_r3 exome, exac genome) and an all-null track
+ * object (sites absent from a track's coverage table) to `null`, while keeping
+ * any track with at least one non-null number (including `0`) and preserving
+ * partial nulls (such as `median` on gnomad_r4 and gnomad_r4_non_ukb).
+ */
+function normalizeVariantTrackCoverage(
+  raw: RawVariantTrackCoverageT | null | undefined,
+): VariantTrackCoverage | null {
+  if (!raw) return null;
+  const track: VariantTrackCoverage = {
+    mean_depth: raw.mean,
+    median_depth: raw.median,
+    fraction_over_1: raw.over_1,
+    fraction_over_5: raw.over_5,
+    fraction_over_10: raw.over_10,
+    fraction_over_15: raw.over_15,
+    fraction_over_20: raw.over_20,
+    fraction_over_25: raw.over_25,
+    fraction_over_30: raw.over_30,
+    fraction_over_50: raw.over_50,
+    fraction_over_100: raw.over_100,
+  };
+  return Object.values(track).some((value) => value != null) ? track : null;
+}
 
 /** A closed 1-based genomic interval. */
 interface Interval {
@@ -1009,33 +969,74 @@ function computeAf(ac: number | null | undefined, an: number | null | undefined)
 }
 
 /**
- * A list row's per-group columns from the records its overall counts read:
- * each of the dataset's groups summed across those records, gnomAD's counts
- * kept (0 included); null for a group none of them lists; af null where an is
- * 0. Only the dataset's groups become columns, so the `id: ""` totals entry
- * and any other ID are never read.
+ * Wrapper marking an error thrown by a local stream consumer (such as canvas
+ * staging capacity exhaustion or DuckDB write errors) so `withRetry` never
+ * retries the upstream fetch for a local failure. Unwrapped untouched on exit.
  */
-function groupColumns(
-  records: readonly (Pick<NonNullable<z.infer<typeof RawListSeqData>>, 'populations'> | null)[],
-  groups: readonly ListRowGroup[],
-): GroupColumns {
-  const sums = new Map<string, { ac: number; an: number }>();
-  for (const record of records) {
-    for (const { id, ac, an } of record?.populations ?? []) {
-      const sum = sums.get(id) ?? { ac: 0, an: 0 };
-      sum.ac += ac ?? 0;
-      sum.an += an ?? 0;
-      sums.set(id, sum);
-    }
+class LocalConsumerError extends Error {
+  readonly original: unknown;
+
+  constructor(original: unknown) {
+    super('Local stream consumer failed');
+    this.original = original;
   }
-  const columns: GroupColumns = {};
-  for (const group of groups) {
-    const sum = sums.get(group);
-    columns[`ac_${group}`] = sum?.ac ?? null;
-    columns[`an_${group}`] = sum?.an ?? null;
-    columns[`af_${group}`] = sum ? computeAf(sum.ac, sum.an) : null;
+}
+
+/**
+ * Reusable per-call scratch buffers for per-group `populations` columns on
+ * variant-list rows. Allocated once per streaming call instead of creating a
+ * `Map`, 11 `{ ac, an }` objects, and a spread copy on every row.
+ */
+interface GroupScratch {
+  acSums: Float64Array;
+  anSums: Float64Array;
+  columns: readonly { ac: GroupColumn; af: GroupColumn; an: GroupColumn }[];
+  index: Map<string, number>;
+  seen: Uint8Array;
+}
+
+function createGroupScratch(groups: readonly ListRowGroup[]): GroupScratch {
+  const index = new Map<string, number>();
+  const columns: { ac: GroupColumn; af: GroupColumn; an: GroupColumn }[] = [];
+  for (const [i, group] of groups.entries()) {
+    index.set(group, i);
+    columns.push({ ac: `ac_${group}`, an: `an_${group}`, af: `af_${group}` });
   }
-  return columns;
+  return {
+    columns,
+    index,
+    acSums: new Float64Array(groups.length),
+    anSums: new Float64Array(groups.length),
+    seen: new Uint8Array(groups.length),
+  };
+}
+
+function accumulateGroupPopulations(
+  scratch: GroupScratch,
+  pops: readonly { id: string; ac: number | null; an: number | null }[] | null | undefined,
+): void {
+  if (!pops) return;
+  const { index, seen, acSums, anSums } = scratch;
+  for (let i = 0; i < pops.length; i += 1) {
+    const entry = pops[i];
+    if (!entry) continue;
+    const idx = index.get(entry.id);
+    if (idx === undefined) continue;
+    seen[idx] = 1;
+    acSums[idx] = (acSums[idx] ?? 0) + (entry.ac ?? 0);
+    anSums[idx] = (anSums[idx] ?? 0) + (entry.an ?? 0);
+  }
+}
+
+/** Filters accepted by {@link GnomadService.consumeGeneVariants} and {@link GnomadService.listGeneVariants}. */
+export interface GeneVariantFilters {
+  annotations?: boolean | undefined;
+  consequenceClass?: ConsequenceClass | undefined;
+  lofConfidence?: LofConfidence | undefined;
+  maxAf?: number | undefined;
+  maxFaf?: number | undefined;
+  passOnly?: boolean | undefined;
+  populations?: boolean | undefined;
 }
 
 /** One record's counts, shared by the callset and joint group vectors, the per-callset view, and the joint overall. */
@@ -1049,16 +1050,6 @@ function groupCounts(
     homozygote_count: p.homozygote_count ?? 0,
     hemizygote_count: p.hemizygote_count,
   };
-}
-
-/**
- * The QC filters of a callset that carries the variant (has an AC, as `source`
- * counts it); null for one that does not. An absent list stays null.
- */
-function carriedFilters(
-  callset: { ac: number | null; filters?: string[] | null | undefined } | null,
-): string[] | null {
-  return callset?.ac != null ? (callset.filters ?? null) : null;
 }
 
 /**
@@ -1111,41 +1102,6 @@ function primaryTranscriptConsequence(
     lof_filter: primary.lof_filter ?? null,
     lof_flags: primary.lof_flags ?? null,
   };
-}
-
-/**
- * The transcript gnomAD's gene table marks each row's consequence against
- * (VariantList/variantTableColumns.tsx): the gene's MANE Select transcript,
- * else its canonical one. Null for a gene with neither.
- */
-function genePrimaryTranscript(
-  gene: z.infer<typeof RawGeneVariants>,
-): { id: string; kind: Exclude<ConsequenceTranscript, 'other'> } | null {
-  if (gene.mane_select_transcript) {
-    return { id: gene.mane_select_transcript.ensembl_id, kind: 'mane_select' };
-  }
-  if (gene.canonical_transcript_id) return { id: gene.canonical_transcript_id, kind: 'canonical' };
-  return null;
-}
-
-/** The gene a list row names. */
-type ListRowGene = Pick<GeneVariantRow, 'gene_id' | 'gene_symbol'>;
-
-/**
- * The gene every row of a gene or transcript list is on, read once from the
- * document root; null on a region, whose rows each name their own.
- */
-function listTargetGene(data: z.infer<typeof VariantListResponse>): ListRowGene | null {
-  if (data.gene) {
-    return { gene_id: data.gene.gene_id ?? null, gene_symbol: data.gene.symbol ?? null };
-  }
-  if (data.transcript) {
-    return {
-      gene_id: data.transcript.gene_id ?? null,
-      gene_symbol: data.transcript.gene?.symbol ?? null,
-    };
-  }
-  return null;
 }
 
 /**
@@ -1717,6 +1673,10 @@ export class GnomadService {
       source,
       flags: v.flags ?? [],
       qc_status: qcStatus([callsets.exome?.filters ?? null, callsets.genome?.filters ?? null]),
+      coverage: {
+        exome: normalizeVariantTrackCoverage(v.coverage?.exome),
+        genome: normalizeVariantTrackCoverage(v.coverage?.genome),
+      },
       consequence: tc?.major_consequence ?? null,
       transcript_id: tc?.transcript_id ?? null,
       hgvsc: tc?.hgvsc ?? null,
@@ -1817,85 +1777,170 @@ export class GnomadService {
   }
 
   /**
-   * List variants in a gene / transcript / region, filtered by consequence class,
-   * LOFTEE confidence, max-AF, and max-FAF; a row with a null af or faf95_max
-   * is kept by the filter on it, and lofConfidence keeps only the rows whose
-   * lof equals it. Returns the full normalized row set (the handler spills it):
-   * with annotations, each row an AnnotatedGeneVariantRow; with populations,
-   * each row also carries its dataset's per-group columns (LIST_ROW_GROUPS),
-   * last. passOnly selects the counts a row reads (see normalizeListVariant)
-   * but drops no row: the caller counts the QC-failed rows first, then drops them.
+   * Stream-parse, normalize, filter, and pass variants of a gene / transcript /
+   * region to `consumer` while holding the concurrency semaphore slot through
+   * completion (including DuckDB staging when called from `gnomad_list_gene_variants`).
+   *
+   * Wrapped in `withRetry` so transient upstream HTTP/stream/GraphQL errors
+   * retry the whole attempt cleanly, while any local consumer error (such as
+   * `canvas_capacity_exhausted`, `canvas_not_found`, or a DuckDB failure) fails
+   * fast in one upstream fetch without retrying.
    */
-  async listGeneVariants(
+  async consumeGeneVariants<T>(
     target: GenomeTarget,
-    filters: {
-      annotations?: boolean | undefined;
-      consequenceClass?: ConsequenceClass | undefined;
-      lofConfidence?: LofConfidence | undefined;
-      maxAf?: number | undefined;
-      maxFaf?: number | undefined;
-      passOnly?: boolean | undefined;
-      populations?: boolean | undefined;
-    },
+    filters: GeneVariantFilters,
     dsCtx: DatasetContext,
     ctx: Context,
-  ): Promise<GeneVariantRow[]> {
+    consumer: (rows: AsyncIterable<GeneVariantRow>) => Promise<T>,
+  ): Promise<T> {
     const deadline = Date.now() + UPSTREAM_CALL_BUDGET_MS;
     const annotations = filters.annotations ?? false;
     const populations = filters.populations ?? false;
+    const passOnly = filters.passOnly ?? false;
     const { query, variables } = this.buildTargetQuery(target, dsCtx, {
       kind: 'variants',
       annotations,
       populations,
     });
-    const data = await this.graphql(
-      query,
-      variables,
-      VariantListResponse,
-      'gnomad.listGeneVariants',
-      ctx,
-      { relayRegionRejections: true, deadline },
-    );
-    assertFeatureFound(target, data, dsCtx);
-    assertNuclearFeature(target, data.gene ?? data.transcript);
-    const raw = (data.gene ?? data.transcript ?? data.region)?.variants ?? [];
-    const feature = {
-      // gnomAD's gene table marks consequences off the primary transcript on gene targets only.
-      primary: data.gene ? genePrimaryTranscript(data.gene) : null,
-      gene: listTargetGene(data),
-    };
-    const columns = { annotations, groups: populations ? LIST_ROW_GROUPS[dsCtx.parent] : null };
-    const rows = raw.map((r) =>
-      this.normalizeListVariant(r, feature, filters.passOnly ?? false, columns),
-    );
-    return rows.filter((row) => {
-      if (filters.consequenceClass && row.consequence_class !== filters.consequenceClass)
-        return false;
-      if (filters.lofConfidence && row.lof !== filters.lofConfidence) return false;
-      if (filters.maxAf != null && row.af != null && row.af > filters.maxAf) return false;
-      if (filters.maxFaf != null && row.faf95_max != null && row.faf95_max > filters.maxFaf)
-        return false;
-      return true;
+    const reqCtx = requestContextService.createRequestContext({
+      operation: 'gnomad.listGeneVariants',
+      parentContext: ctx,
+    });
+    const deadlineMs = remainingBudget(deadline, ctx.signal, 'gnomAD');
+    const groupScratch = populations ? createGroupScratch(LIST_ROW_GROUPS[dsCtx.parent]) : null;
+    const body = JSON.stringify({ query, variables });
+
+    return await withRetry<T>(
+      async ({ signal }) => {
+        await this.acquireSlot(signal);
+        try {
+          const timeoutMs = Math.min(this.timeoutMs, remainingBudget(deadline, signal, 'gnomAD'));
+          const response = await fetchWithTimeout(this.baseUrl, timeoutMs, reqCtx, {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              accept: 'application/json',
+              'user-agent': upstreamUserAgent(),
+            },
+            body,
+            signal,
+          }).catch((err: unknown) => {
+            const rejection = regionRejection(err);
+            if (rejection) throw rejection;
+            return sanitizeUpstreamError(err, 'gnomAD');
+          });
+
+          let feature: VariantListFeatureMeta = { primary: null, gene: null };
+          let streamFailed = false;
+          let lastStreamError: unknown;
+
+          const matchedStream = (async function* (self: GnomadService) {
+            try {
+              for await (const raw of streamVariantList(
+                response,
+                target,
+                dsCtx.reference_genome,
+                (meta) => {
+                  feature = meta;
+                },
+              )) {
+                const row = self.normalizeListVariant(
+                  raw,
+                  feature,
+                  passOnly,
+                  annotations,
+                  groupScratch,
+                );
+                if (filters.consequenceClass && row.consequence_class !== filters.consequenceClass)
+                  continue;
+                if (filters.lofConfidence && row.lof !== filters.lofConfidence) continue;
+                if (filters.maxAf != null && row.af != null && row.af > filters.maxAf) continue;
+                if (
+                  filters.maxFaf != null &&
+                  row.faf95_max != null &&
+                  row.faf95_max > filters.maxFaf
+                )
+                  continue;
+                yield row;
+              }
+            } catch (err) {
+              streamFailed = true;
+              lastStreamError = err;
+              throw err;
+            }
+          })(this);
+
+          try {
+            return await consumer(matchedStream);
+          } catch (err) {
+            if (streamFailed && err === lastStreamError) throw err;
+            throw new LocalConsumerError(err);
+          } finally {
+            await matchedStream.return(undefined).catch(() => {});
+          }
+        } finally {
+          this.releaseSlot();
+        }
+      },
+      {
+        operation: 'gnomad.listGeneVariants',
+        context: reqCtx,
+        baseDelayMs: 1500,
+        maxRetries: 3,
+        signal: ctx.signal,
+        deadlineMs,
+        isTransient: (error) => !(error instanceof LocalConsumerError) && defaultIsTransient(error),
+      },
+    ).catch((err: unknown) => {
+      ctx.signal.throwIfAborted();
+      if (err instanceof LocalConsumerError) throw err.original;
+      if (err instanceof McpError && err.data?.reason === 'retry_deadline_exceeded') {
+        sanitizeUpstreamError(err, 'gnomAD');
+      }
+      throw err;
     });
   }
 
   /**
-   * One list row. `feature` carries what the target's document root gives
-   * every row: its primary transcript (gene targets only) and its gene (null
-   * on a region, whose row names its own). `columns` names the opt-in columns
-   * the row carries: the annotations, and the per-group columns of `groups`
-   * (null without populations).
+   * List variants in a gene / transcript / region, filtered by consequence class,
+   * LOFTEE confidence, max-AF, and max-FAF; a row with a null af or faf95_max
+   * is kept by the filter on it, and lofConfidence keeps only the rows whose
+   * lof equals it. Collects over {@link consumeGeneVariants} into a materialized
+   * array for direct service callers and tests.
+   */
+  async listGeneVariants(
+    target: GenomeTarget,
+    filters: GeneVariantFilters,
+    dsCtx: DatasetContext,
+    ctx: Context,
+  ): Promise<GeneVariantRow[]> {
+    return await this.consumeGeneVariants(target, filters, dsCtx, ctx, async (stream) => {
+      const rows: GeneVariantRow[] = [];
+      for await (const row of stream) rows.push(row);
+      return rows;
+    });
+  }
+
+  /**
+   * Build one list row object in a single pass, in exact declared column order:
+   * 20 base columns, optional 5 annotation columns, then optional per-group
+   * `ac_`/`an_`/`af_` columns. Avoids per-row `Map`, temporary count objects,
+   * and object spreads.
    */
   private normalizeListVariant(
     r: RawListVariantT,
-    feature: { primary: ReturnType<typeof genePrimaryTranscript>; gene: ListRowGene | null },
+    feature: VariantListFeatureMeta,
     passOnly: boolean,
-    columns: { annotations: boolean; groups: readonly ListRowGroup[] | null },
+    annotations: boolean,
+    groupScratch: GroupScratch | null,
   ): GeneVariantRow | AnnotatedGeneVariantRow {
     const { exome, genome, joint } = r;
-    const exomeFilters = carriedFilters(exome);
-    const genomeFilters = carriedFilters(genome);
-    const qc = qcStatus([exomeFilters, genomeFilters]);
+    const hasExome = exome?.ac != null;
+    const hasGenome = genome?.ac != null;
+    const exomeFilters = hasExome ? (exome.filters ?? null) : null;
+    const genomeFilters = hasGenome ? (genome.filters ?? null) : null;
+    const qc: QcStatus =
+      exomeFilters?.length === 0 || genomeFilters?.length === 0 ? 'pass' : 'filtered';
     /**
      * Overall counts match normalizeVariant(): gnomAD's joint record where it
      * carries an AC (gnomad_r4), else the sum across exome + genome. ac, an, and
@@ -1917,52 +1962,75 @@ export class GnomadService {
     const dropFailed = passOnly && qc === 'pass';
     const ex = !dropFailed || exomeFilters?.length === 0 ? exome : null;
     const ge = !dropFailed || genomeFilters?.length === 0 ? genome : null;
-    const records = joint?.ac != null ? [joint] : [ex, ge];
-    const counts =
-      joint?.ac != null
-        ? {
-            ac: joint.ac,
-            an: joint.an ?? 0,
-            homozygote_count: joint.homozygote_count ?? 0,
-            hemizygote_count: joint.hemizygote_count ?? null,
-            faf: faf95Of(joint.fafmax?.faf95_max, joint.fafmax?.faf95_max_gen_anc),
-          }
-        : {
-            ac: (ex?.ac ?? 0) + (ge?.ac ?? 0),
-            an: (ex?.an ?? 0) + (ge?.an ?? 0),
-            homozygote_count: (ex?.homozygote_count ?? 0) + (ge?.homozygote_count ?? 0),
-            hemizygote_count:
-              ex?.hemizygote_count == null && ge?.hemizygote_count == null
-                ? null
-                : (ex?.hemizygote_count ?? 0) + (ge?.hemizygote_count ?? 0),
-            faf: highestFaf(
-              [ex, ge].flatMap((callset) => [
-                faf95Of(callset?.fafmax?.faf95_max, callset?.fafmax?.faf95_max_gen_anc),
-                faf95Of(callset?.faf95?.popmax, callset?.faf95?.popmax_population),
-              ]),
-            ),
-          };
-    const source: string[] = [];
-    if (exome?.ac != null) source.push('exome');
-    if (genome?.ac != null) source.push('genome');
+    let ac: number;
+    let an: number;
+    let hom: number;
+    let hemi: number | null;
+    let fafMax: number | null = null;
+    let fafGroup: string | null = null;
+
+    if (joint?.ac != null) {
+      ac = joint.ac;
+      an = joint.an ?? 0;
+      hom = joint.homozygote_count ?? 0;
+      hemi = joint.hemizygote_count ?? null;
+      const jointFaf = joint.fafmax?.faf95_max;
+      if (jointFaf != null) {
+        fafMax = jointFaf;
+        fafGroup = joint.fafmax?.faf95_max_gen_anc ?? null;
+      }
+    } else {
+      ac = (ex?.ac ?? 0) + (ge?.ac ?? 0);
+      an = (ex?.an ?? 0) + (ge?.an ?? 0);
+      hom = (ex?.homozygote_count ?? 0) + (ge?.homozygote_count ?? 0);
+      hemi =
+        ex?.hemizygote_count == null && ge?.hemizygote_count == null
+          ? null
+          : (ex?.hemizygote_count ?? 0) + (ge?.hemizygote_count ?? 0);
+      const exFafMax = ex?.fafmax?.faf95_max;
+      if (exFafMax != null) {
+        fafMax = exFafMax;
+        fafGroup = ex?.fafmax?.faf95_max_gen_anc ?? null;
+      }
+      const exFaf95 = ex?.faf95?.popmax;
+      if (exFaf95 != null && (fafMax === null || exFaf95 > fafMax)) {
+        fafMax = exFaf95;
+        fafGroup = ex?.faf95?.popmax_population ?? null;
+      }
+      const geFafMax = ge?.fafmax?.faf95_max;
+      if (geFafMax != null && (fafMax === null || geFafMax > fafMax)) {
+        fafMax = geFafMax;
+        fafGroup = ge?.fafmax?.faf95_max_gen_anc ?? null;
+      }
+      const geFaf95 = ge?.faf95?.popmax;
+      if (geFaf95 != null && (fafMax === null || geFaf95 > fafMax)) {
+        fafMax = geFaf95;
+        fafGroup = ge?.faf95?.popmax_population ?? null;
+      }
+    }
+
+    const source = hasExome ? (hasGenome ? 'exome|genome' : 'exome') : hasGenome ? 'genome' : '';
     const transcriptId = r.transcript_id ?? null;
     const { primary } = feature;
     const gene = feature.gene ?? r;
+
     const row: GeneVariantRow = {
       variant_id: r.variant_id,
-      af: computeAf(counts.ac, counts.an),
-      ac: counts.ac,
-      an: counts.an,
+      af: an === 0 ? null : ac / an,
+      ac,
+      an,
       consequence: r.consequence,
       consequence_class: classifyConsequence(r.consequence),
-      homozygote_count: counts.homozygote_count,
-      hemizygote_count: counts.hemizygote_count,
-      faf95_max: counts.faf?.value ?? null,
-      faf95_max_group: counts.faf?.group ?? null,
-      source: source.join('|'),
-      flags: (r.flags ?? []).join('|'),
-      exome_filters: exomeFilters?.join('|') ?? null,
-      genome_filters: genomeFilters?.join('|') ?? null,
+      homozygote_count: hom,
+      hemizygote_count: hemi,
+      faf95_max: fafMax,
+      faf95_max_group: fafGroup,
+      source,
+      flags: r.flags && r.flags.length > 0 ? r.flags.join('|') : '',
+      exome_filters:
+        exomeFilters === null ? null : exomeFilters.length > 0 ? exomeFilters.join('|') : '',
+      genome_filters:
+        genomeFilters === null ? null : genomeFilters.length > 0 ? genomeFilters.join('|') : '',
       qc_status: qc,
       gene_id: gene.gene_id ?? null,
       gene_symbol: gene.gene_symbol ?? null,
@@ -1970,18 +2038,44 @@ export class GnomadService {
       consequence_transcript: primary && (transcriptId === primary.id ? primary.kind : 'other'),
       lof: r.lof ?? null,
     };
-    // The opt-in columns follow every default one, the per-group ones last; a row carries only those its call asked for.
-    const annotated: GeneVariantRow | AnnotatedGeneVariantRow = columns.annotations
-      ? {
-          ...row,
-          hgvsc: r.hgvsc ?? null,
-          hgvsp: r.hgvsp ?? null,
-          lof_filter: r.lof_filter ?? null,
-          lof_flags: r.lof_flags ?? null,
-          rsids: (r.rsids ?? []).join('|'),
+
+    if (annotations) {
+      row.hgvsc = r.hgvsc ?? null;
+      row.hgvsp = r.hgvsp ?? null;
+      row.lof_filter = r.lof_filter ?? null;
+      row.lof_flags = r.lof_flags ?? null;
+      row.rsids = r.rsids && r.rsids.length > 0 ? r.rsids.join('|') : '';
+    }
+
+    if (groupScratch) {
+      const { columns, acSums, anSums, seen } = groupScratch;
+      acSums.fill(0);
+      anSums.fill(0);
+      seen.fill(0);
+      if (joint?.ac != null) {
+        accumulateGroupPopulations(groupScratch, joint.populations);
+      } else {
+        accumulateGroupPopulations(groupScratch, ex?.populations);
+        accumulateGroupPopulations(groupScratch, ge?.populations);
+      }
+      for (let i = 0; i < columns.length; i += 1) {
+        const col = columns[i];
+        if (!col) continue;
+        if (seen[i]) {
+          const groupAc = acSums[i] ?? 0;
+          const groupAn = anSums[i] ?? 0;
+          row[col.ac] = groupAc;
+          row[col.an] = groupAn;
+          row[col.af] = groupAn === 0 ? null : groupAc / groupAn;
+        } else {
+          row[col.ac] = null;
+          row[col.an] = null;
+          row[col.af] = null;
         }
-      : row;
-    return columns.groups ? { ...annotated, ...groupColumns(records, columns.groups) } : annotated;
+      }
+    }
+
+    return row;
   }
 
   /**

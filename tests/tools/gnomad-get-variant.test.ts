@@ -33,6 +33,11 @@ import {
 } from '../helpers/live-consequences.js';
 import { fakeFafVariants } from '../helpers/live-faf.js';
 import { SUBSET_REPLIES } from '../helpers/live-subsets.js';
+import {
+  COVERAGE_TRACK_FIELDS,
+  fakeVariantCoverage,
+  selectedVariantCoverageFields,
+} from '../helpers/live-variant-coverage.js';
 import { minimalVariant } from '../helpers/minimal-variant.js';
 
 /** Real service for genuine dataset/build derivation; network method overridden per-test. */
@@ -96,6 +101,7 @@ function record(variantId: string): VariantRecord {
     source: ['exome'],
     flags: [],
     qc_status: 'pass',
+    coverage: { exome: null, genome: null },
     consequence: 'missense_variant',
     transcript_id: 'ENST1',
     hgvsc: null,
@@ -405,6 +411,7 @@ describe('gnomad_get_variant handler', () => {
       source: [],
       flags: [],
       qc_status: 'filtered',
+      coverage: { exome: null, genome: null },
       consequence: null,
       transcript_id: null,
       hgvsc: null,
@@ -644,7 +651,7 @@ const FAILURE_CASES: FailureCase[] = [
   {
     reason: 'upstream_timeout',
     id: '1-100-A-T',
-    fetches: 2,
+    fetches: 1,
     respond: (_request, init) => hang(init),
   },
   {
@@ -864,7 +871,7 @@ describe('gnomad_get_variant ClinVar side lookups in a batch', () => {
         ...Array(4).fill('GnomadVariant'),
         'GnomadVariantOnly',
         'GnomadVariantByRsid',
-        ...Array(4).fill('GnomadClinvar'),
+        ...Array(2).fill('GnomadClinvar'),
       ].sort(),
     );
   });
@@ -1560,6 +1567,8 @@ describe('gnomad_get_variant QC status (#54)', () => {
       'source',
       'flags',
       'qc_status',
+      // https://github.com/cyanheads/gnomad-genetics-mcp-server/issues/88
+      'coverage',
       'consequence',
       'transcript_id',
       // https://github.com/cyanheads/gnomad-genetics-mcp-server/issues/65
@@ -2262,5 +2271,158 @@ describe('gnomad_get_variant HGVS and LOFTEE fields (#65)', () => {
     expect(transcript).toMatch(/minor isoform[^.]*primary_transcript/);
     expect(shape.lof_curations.description).toMatch(/empty when gnomAD has none/);
     expect(Object.keys(shape)).not.toContain('is_mane_select');
+  });
+});
+
+// https://github.com/cyanheads/gnomad-genetics-mcp-server/issues/88
+describe('gnomad_get_variant site coverage (#88)', () => {
+  const operationOf = (query: string) => /query\s+(\w+)/.exec(query)?.[1];
+  const out = (result: Awaited<ReturnType<typeof runToolContract>>) =>
+    gnomadGetVariant.output.parse(result.structuredContent);
+
+  it('returns unrounded exome and genome coverage on gnomad_r4 2-165389802-A-AT with zero extra requests and full content[] parity', async () => {
+    const requests = fakeVariantCoverage();
+    initGnomadService({} as never, {} as never);
+
+    const result = await runToolContract(gnomadGetVariant, {
+      variants: ['2-165389802-A-AT'],
+      dataset: 'gnomad_r4',
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(requests.map((r) => operationOf(r.query))).toEqual(['GnomadVariant']);
+    expect(selectedVariantCoverageFields(requests[0]!.query)).toEqual({
+      exome: [...COVERAGE_TRACK_FIELDS],
+      genome: [...COVERAGE_TRACK_FIELDS],
+    });
+    const [found] = out(result).found;
+    expect(found?.coverage).toEqual({
+      exome: {
+        mean_depth: 30.435080792451437,
+        median_depth: null,
+        fraction_over_1: 0.9999849510292812,
+        fraction_over_5: 0.9996360885262543,
+        fraction_over_10: 0.9986059180761396,
+        fraction_over_15: 0.9913714674251348,
+        fraction_over_20: 0.9617550930505221,
+        fraction_over_25: 0.862512603512977,
+        fraction_over_30: 0.6247662279207657,
+        fraction_over_50: 0.0016211845728896896,
+        fraction_over_100: 0.0008016997128382769,
+      },
+      genome: {
+        mean_depth: 30.718278430169313,
+        median_depth: null,
+        fraction_over_1: 0.9998745,
+        fraction_over_5: 0.9998605,
+        fraction_over_10: 0.99969316,
+        fraction_over_15: 0.99687594,
+        fraction_over_20: 0.9666955,
+        fraction_over_25: 0.8509107,
+        fraction_over_30: 0.6676662,
+        fraction_over_50: 0.0034448132,
+        fraction_over_100: 0.000027893224,
+      },
+    });
+    const lines = textOf(result.content).split('\n');
+    expect(lines).toContain(
+      '**Site coverage (exome):** mean 30.435080792451437 | median Not available | frac ≥1×=0.9999849510292812 5×=0.9996360885262543 10×=0.9986059180761396 15×=0.9913714674251348 20×=0.9617550930505221 25×=0.862512603512977 30×=0.6247662279207657 50×=0.0016211845728896896 100×=0.0008016997128382769',
+    );
+    expect(lines).toContain(
+      '**Site coverage (genome):** mean 30.718278430169313 | median Not available | frac ≥1×=0.9998745 5×=0.9998605 10×=0.99969316 15×=0.99687594 20×=0.9666955 25×=0.8509107 30×=0.6676662 50×=0.0034448132 100×=0.000027893224',
+    );
+    expect((result.structuredContent as { notice?: string }).notice).toBeUndefined();
+  });
+
+  it('renders populated median_depth and unsupported null tracks on gnomad_r3, gnomad_r2_1, and exac without adding a subset coverage notice', async () => {
+    fakeVariantCoverage();
+    initGnomadService({} as never, {} as never);
+
+    const r3 = await runToolContract(gnomadGetVariant, {
+      variants: ['1-55039974-G-T'],
+      dataset: 'gnomad_r3',
+    });
+    const r2Sub = await runToolContract(gnomadGetVariant, {
+      variants: ['1-55505647-G-T'],
+      dataset: 'gnomad_r2_1_non_cancer',
+    });
+    const exac = await runToolContract(gnomadGetVariant, {
+      variants: ['1-55505647-G-T'],
+      dataset: 'exac',
+    });
+
+    expect(out(r3).found[0]?.coverage.exome).toBeNull();
+    expect(out(r3).found[0]?.coverage.genome?.median_depth).toBe(34);
+    expect(textOf(r3.content).split('\n')).toContain('**Site coverage (exome):** Not available');
+    expect(textOf(r3.content)).toContain('mean 35.59847702992943 | median 34');
+
+    expect(out(r2Sub).found[0]?.coverage.exome?.median_depth).toBe(91);
+    expect(out(r2Sub).found[0]?.coverage.genome?.median_depth).toBe(35);
+    expect(out(r2Sub).found[0]?.coverage.genome?.fraction_over_100).toBe(0);
+    // Subset coverage does not add a notice on gnomad_get_variant.
+    expect((r2Sub.structuredContent as { notice?: string }).notice).toBeUndefined();
+
+    expect(out(exac).found[0]?.coverage.exome?.median_depth).toBe(9);
+    expect(out(exac).found[0]?.coverage.genome).toBeNull();
+    expect(textOf(exac.content).split('\n')).toContain('**Site coverage (genome):** Not available');
+  });
+
+  it('collapses X-38403555-G-A all-null exome coverage to null on both surfaces even when exome callsets carry calls', async () => {
+    fakeVariantCoverage();
+    initGnomadService({} as never, {} as never);
+
+    const result = await runToolContract(gnomadGetVariant, {
+      variants: ['X-38403555-G-A'],
+      dataset: 'gnomad_r4',
+    });
+
+    const [found] = out(result).found;
+    expect(found?.callsets.exome?.ac).toBe(395_059);
+    expect(found?.coverage.exome).toBeNull();
+    expect(found?.coverage.genome?.mean_depth).toBe(24.483696410141977);
+    expect(textOf(result.content).split('\n')).toContain(
+      '**Site coverage (exome):** Not available',
+    );
+  });
+
+  it('returns site coverage on rsID lookup (2 requests) and split-retry lookup (3 requests) with zero extra requests', async () => {
+    const rsidReqs = fakeVariantCoverage();
+    initGnomadService({} as never, {} as never);
+    const rsidResult = await runToolContract(gnomadGetVariant, {
+      variants: ['rs505151'],
+      dataset: 'gnomad_r4',
+    });
+
+    expect(rsidReqs.map((r) => operationOf(r.query))).toEqual([
+      'GnomadVariantByRsid',
+      'GnomadClinvar',
+    ]);
+    expect(selectedVariantCoverageFields(rsidReqs[0]!.query)).toEqual({
+      exome: [...COVERAGE_TRACK_FIELDS],
+      genome: [...COVERAGE_TRACK_FIELDS],
+    });
+    expect(out(rsidResult).found[0]?.coverage.exome?.mean_depth).toBe(95.23473384527196);
+    expect(out(rsidResult).found[0]?.coverage.genome?.mean_depth).toBe(35.78201444869041);
+
+    vi.restoreAllMocks();
+    const splitReqs = fakeVariantCoverage({ clinvarFails: true });
+    initGnomadService({} as never, {} as never);
+    const splitResult = await runToolContract(gnomadGetVariant, {
+      variants: ['1-55039974-G-T'],
+      dataset: 'gnomad_r4',
+    });
+
+    expect(splitReqs.map((r) => operationOf(r.query))).toEqual([
+      'GnomadVariant',
+      'GnomadVariantOnly',
+      'GnomadClinvar',
+    ]);
+    expect(selectedVariantCoverageFields(splitReqs[1]!.query)).toEqual({
+      exome: [...COVERAGE_TRACK_FIELDS],
+      genome: [...COVERAGE_TRACK_FIELDS],
+    });
+    expect(out(splitResult).found[0]?.clinvar_unavailable).toBe(true);
+    expect(out(splitResult).found[0]?.coverage.exome?.mean_depth).toBe(56.13959972474064);
+    expect(out(splitResult).found[0]?.coverage.genome?.mean_depth).toBe(35.59847702992943);
   });
 });

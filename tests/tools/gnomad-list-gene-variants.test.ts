@@ -93,11 +93,23 @@ function filteredRow(i: number): GeneVariantRow {
   };
 }
 
-/** Stub the service so listGeneVariants yields a fixed row set; real build derivation. */
+async function* asAsyncIterable<T>(items: readonly T[]): AsyncGenerator<T> {
+  for (const item of items) yield item;
+}
+
+/** Stub the service so consumeGeneVariants yields a fixed row set; real build derivation. */
 function stubService(rows: GeneVariantRow[]) {
   const fake = {
     resolveDatasetContext: realService.resolveDatasetContext.bind(realService),
-    listGeneVariants: vi.fn(async () => rows),
+    consumeGeneVariants: vi.fn(
+      async (
+        _target: unknown,
+        _filters: unknown,
+        _dsCtx: unknown,
+        _ctx: unknown,
+        consumer: (stream: AsyncIterable<GeneVariantRow>) => Promise<unknown>,
+      ) => consumer(asAsyncIterable(rows)),
+    ),
   };
   vi.spyOn(serviceModule, 'getGnomadService').mockReturnValue(fake as never);
   return fake;
@@ -148,7 +160,10 @@ function fakeCanvas() {
       return existed;
     },
   });
-  const canvas = { acquire: vi.fn(async (id?: string) => instance(id ?? MINTED)) };
+  const canvas = {
+    acquire: vi.fn(async (id?: string) => instance(id ?? MINTED)),
+    drop: vi.fn(async () => true),
+  };
   return { canvas, tables, dropped };
 }
 
@@ -628,7 +643,7 @@ describe('gnomad_list_gene_variants QC status (#54)', () => {
       });
 
       expect(result.structuredContent).toMatchObject({ preview: rows, total: 3, qc_filtered: 1 });
-      expect(fake.listGeneVariants).toHaveBeenCalledWith(
+      expect(fake.consumeGeneVariants).toHaveBeenCalledWith(
         { kind: 'gene', value: 'PCSK9' },
         {
           annotations: false,
@@ -639,6 +654,7 @@ describe('gnomad_list_gene_variants QC status (#54)', () => {
         },
         expect.anything(),
         expect.anything(),
+        expect.any(Function),
       );
     },
   );
@@ -655,7 +671,7 @@ describe('gnomad_list_gene_variants QC status (#54)', () => {
       pass_only: true,
     });
 
-    expect(fake.listGeneVariants).toHaveBeenCalledWith(
+    expect(fake.consumeGeneVariants).toHaveBeenCalledWith(
       { kind: 'gene', value: 'PCSK9' },
       {
         annotations: false,
@@ -666,6 +682,7 @@ describe('gnomad_list_gene_variants QC status (#54)', () => {
       },
       expect.anything(),
       expect.anything(),
+      expect.any(Function),
     );
     expect(result.structuredContent).toMatchObject({ preview: [row(1)], total: 1, qc_filtered: 1 });
   });
@@ -993,7 +1010,7 @@ describe('gnomad_list_gene_variants handler — input contracts', () => {
     await expect(gnomadListGeneVariants.handler(input, ctx as never)).rejects.toMatchObject({
       data: { reason: 'incoherent_build' },
     });
-    expect(fake.listGeneVariants).not.toHaveBeenCalled();
+    expect(fake.consumeGeneVariants).not.toHaveBeenCalled();
   });
 
   it('rejects a malformed region string at parse time', () => {
@@ -1022,11 +1039,12 @@ describe('gnomad_list_gene_variants handler — input contracts', () => {
     const input = gnomadListGeneVariants.input.parse({ region: '13-32315474-32400266' });
     await gnomadListGeneVariants.handler(input, ctx as never);
 
-    expect(fake.listGeneVariants).toHaveBeenCalledWith(
+    expect(fake.consumeGeneVariants).toHaveBeenCalledWith(
       expect.objectContaining({ kind: 'region', value: '13-32315474-32400266' }),
       expect.anything(),
       expect.anything(),
       expect.anything(),
+      expect.any(Function),
     );
   });
 
@@ -1036,7 +1054,7 @@ describe('gnomad_list_gene_variants handler — input contracts', () => {
     // ValidationError instead of reaching gnomAD (which 500s and burns the retry
     // budget). Drive the real service so the guard actually runs.
     const real = new GnomadService(getServerConfig());
-    const graphql = vi.spyOn(real as any, 'graphql');
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
     vi.spyOn(serviceModule, 'getGnomadService').mockReturnValue(real as never);
     vi.spyOn(canvasAccessor, 'getCanvas').mockReturnValue(undefined);
 
@@ -1046,7 +1064,7 @@ describe('gnomad_list_gene_variants handler — input contracts', () => {
       code: JsonRpcErrorCode.ValidationError,
       data: { reason: 'invalid_region' },
     });
-    expect(graphql).not.toHaveBeenCalled();
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 });
 
@@ -1233,11 +1251,12 @@ describe('gnomad_list_gene_variants blank transcript_id (#31)', () => {
     });
 
     expect(result.isError).toBeFalsy();
-    expect(fake.listGeneVariants).toHaveBeenCalledWith(
+    expect(fake.consumeGeneVariants).toHaveBeenCalledWith(
       target,
       expect.anything(),
       expect.anything(),
       expect.anything(),
+      expect.any(Function),
     );
   });
 
@@ -1251,7 +1270,7 @@ describe('gnomad_list_gene_variants blank transcript_id (#31)', () => {
     expect(
       (result.structuredContent as { error: { data: { reason: string } } }).error.data.reason,
     ).toBe('invalid_target');
-    expect(fake.listGeneVariants).not.toHaveBeenCalled();
+    expect(fake.consumeGeneVariants).not.toHaveBeenCalled();
   });
 
   it('trims a padded transcript_id before the upstream call', async () => {
@@ -1260,11 +1279,12 @@ describe('gnomad_list_gene_variants blank transcript_id (#31)', () => {
 
     await runToolContract(gnomadListGeneVariants, { transcript_id: ' ENST00000302118 ' });
 
-    expect(fake.listGeneVariants).toHaveBeenCalledWith(
+    expect(fake.consumeGeneVariants).toHaveBeenCalledWith(
       { kind: 'transcript', value: 'ENST00000302118' },
       expect.anything(),
       expect.anything(),
       expect.anything(),
+      expect.any(Function),
     );
   });
 });
@@ -1280,11 +1300,12 @@ describe('gnomad_list_gene_variants blank gene (#31)', () => {
     });
 
     expect(result.isError).toBeFalsy();
-    expect(fake.listGeneVariants).toHaveBeenCalledWith(
+    expect(fake.consumeGeneVariants).toHaveBeenCalledWith(
       { kind: 'region', value: '1-55039974-55039980' },
       expect.anything(),
       expect.anything(),
       expect.anything(),
+      expect.any(Function),
     );
   });
 
@@ -1298,7 +1319,7 @@ describe('gnomad_list_gene_variants blank gene (#31)', () => {
     expect(
       (result.structuredContent as { error: { data: { reason: string } } }).error.data.reason,
     ).toBe('invalid_target');
-    expect(fake.listGeneVariants).not.toHaveBeenCalled();
+    expect(fake.consumeGeneVariants).not.toHaveBeenCalled();
   });
 
   it('still rejects a non-blank one-character gene at parse time', async () => {
@@ -1312,7 +1333,7 @@ describe('gnomad_list_gene_variants blank gene (#31)', () => {
     expect((result.structuredContent as { error: { code: number } }).error.code).toBe(
       JsonRpcErrorCode.InvalidParams,
     );
-    expect(fake.listGeneVariants).not.toHaveBeenCalled();
+    expect(fake.consumeGeneVariants).not.toHaveBeenCalled();
   });
 
   it('trims a padded gene before the upstream call', async () => {
@@ -1321,11 +1342,12 @@ describe('gnomad_list_gene_variants blank gene (#31)', () => {
 
     await runToolContract(gnomadListGeneVariants, { gene: ' PCSK9 ' });
 
-    expect(fake.listGeneVariants).toHaveBeenCalledWith(
+    expect(fake.consumeGeneVariants).toHaveBeenCalledWith(
       { kind: 'gene', value: 'PCSK9' },
       expect.anything(),
       expect.anything(),
       expect.anything(),
+      expect.any(Function),
     );
   });
 });
@@ -1361,11 +1383,12 @@ describe('gnomad_list_gene_variants identifier normalization (#62)', () => {
     const result = await runToolContract(gnomadListGeneVariants, input);
 
     expect(result.isError).toBeFalsy();
-    expect(fake.listGeneVariants).toHaveBeenCalledWith(
+    expect(fake.consumeGeneVariants).toHaveBeenCalledWith(
       target,
       expect.anything(),
       expect.anything(),
       expect.anything(),
+      expect.any(Function),
     );
   });
 
@@ -1380,7 +1403,7 @@ describe('gnomad_list_gene_variants identifier normalization (#62)', () => {
     expect((result.structuredContent as { error: { code: number } }).error.code).toBe(
       JsonRpcErrorCode.InvalidParams,
     );
-    expect(fake.listGeneVariants).not.toHaveBeenCalled();
+    expect(fake.consumeGeneVariants).not.toHaveBeenCalled();
   });
 });
 
@@ -1578,7 +1601,7 @@ describe('gnomad_list_gene_variants paging (#59)', () => {
     expect(page.notice).toBe(continuation(26, 50, 1000));
     expect(canvas.acquire).not.toHaveBeenCalled();
     expect(tables).toEqual({});
-    expect(fake.listGeneVariants).toHaveBeenCalledTimes(1);
+    expect(fake.consumeGeneVariants).toHaveBeenCalledTimes(1);
   });
 
   it('leaves the table of a supplied canvas_id unchanged at an offset past 0', async () => {
@@ -1637,8 +1660,8 @@ describe('gnomad_list_gene_variants paging (#59)', () => {
     expect(pages.map(({ page }) => page.next_offset)).toEqual([25, 50, null, null, null]);
     expect(pages[2]?.page.preview).toHaveLength(16);
     // Every filter reaches the service on every page; pass_only's drop applies to what it returns.
-    expect(fake.listGeneVariants).toHaveBeenCalledTimes(5);
-    for (const call of fake.listGeneVariants.mock.calls as unknown[][]) {
+    expect(fake.consumeGeneVariants).toHaveBeenCalledTimes(5);
+    for (const call of fake.consumeGeneVariants.mock.calls as unknown[][]) {
       expect(call[1]).toEqual({
         annotations: false,
         consequenceClass: 'missense',
@@ -1816,7 +1839,13 @@ describe('gnomad_list_gene_variants target and filter echo (#70)', () => {
       const field = value.startsWith('ENST') ? 'transcript_id' : 'gene';
       vi.spyOn(serviceModule, 'getGnomadService').mockReturnValue({
         resolveDatasetContext: realService.resolveDatasetContext.bind(realService),
-        listGeneVariants: async () => [row(1)],
+        consumeGeneVariants: async (
+          _target: unknown,
+          _filters: unknown,
+          _dsCtx: unknown,
+          _ctx: unknown,
+          consumer: (stream: AsyncIterable<GeneVariantRow>) => Promise<unknown>,
+        ) => consumer(asAsyncIterable([row(1)])),
         getCoverage: async () => [],
       } as never);
       vi.spyOn(canvasAccessor, 'getCanvas').mockReturnValue(undefined);
@@ -2321,7 +2350,7 @@ describe('gnomad_list_gene_variants lof, lof_confidence, and annotations (#65)',
     } as never);
 
     expect(result.isError).toBe(true);
-    expect(fake.listGeneVariants).not.toHaveBeenCalled();
+    expect(fake.consumeGeneVariants).not.toHaveBeenCalled();
   });
 
   it('sends annotations false by default: rows and their lines carry lof and none of the five', async () => {

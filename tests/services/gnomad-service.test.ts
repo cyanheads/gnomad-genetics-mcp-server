@@ -51,6 +51,11 @@ import {
   selectedTranscriptFields,
 } from '../helpers/live-faf.js';
 import { fakeSubsetCoverage } from '../helpers/live-subsets.js';
+import {
+  COVERAGE_TRACK_FIELDS,
+  fakeVariantCoverage,
+  selectedVariantCoverageFields,
+} from '../helpers/live-variant-coverage.js';
 import { minimalVariant } from '../helpers/minimal-variant.js';
 
 const svc = new GnomadService(getServerConfig());
@@ -301,7 +306,9 @@ describe('GnomadService.listGeneVariants — carried-callset sum where a row has
       exome: { ac: 192, an: 303936, af: 0.0006317119393556538, homozygote_count: 0 },
       genome: { ac: 727, an: 152324, af: 0.004772721304587589, homozygote_count: 1 },
     };
-    vi.spyOn(svc as any, 'graphql').mockResolvedValue({ region: { variants: [raw] } });
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      Response.json({ data: { region: { variants: [raw] } } }),
+    );
 
     const dsCtx = svc.resolveDatasetContext('gnomad_r4');
     const rows = await svc.listGeneVariants(
@@ -331,7 +338,9 @@ describe('GnomadService.listGeneVariants — carried-callset sum where a row has
       exome: null,
       genome: { ac: 10, an: 1000, af: 0.01, homozygote_count: 0 },
     };
-    vi.spyOn(svc as any, 'graphql').mockResolvedValue({ region: { variants: [raw] } });
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      Response.json({ data: { region: { variants: [raw] } } }),
+    );
 
     const dsCtx = svc.resolveDatasetContext('gnomad_r4');
     const rows = await svc.listGeneVariants(
@@ -354,7 +363,9 @@ describe("GnomadService.listGeneVariants — gnomAD's joint record (#53)", () =>
 
   /** List one region's raw rows through the real normalizer and filters. */
   async function listRows(raw: unknown[], filters: { maxAf?: number } = {}) {
-    vi.spyOn(svc as any, 'graphql').mockResolvedValue({ region: { variants: raw } });
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      Response.json({ data: { region: { variants: raw } } }),
+    );
     return svc.listGeneVariants(
       { kind: 'region', value: '1-55039784-55039974' },
       filters,
@@ -2499,10 +2510,43 @@ describe('GnomadService.getVariant — ClinVar attribution through the retry loo
       await vi.advanceTimersByTimeAsync(1);
 
       expect(settled).toMatchObject({ variant_id: ID, clinvar: null, clinvar_unavailable: true });
-      // The 45 s budget outlasts one 30 s per-attempt timeout, so a stall gets one retry, not three.
-      expect(operations.filter((operation) => operation === 'GnomadClinvar')).toHaveLength(2);
+      // Default requestTimeoutMs matches the 45 s call budget, so a stall ends after 1 attempt.
+      expect(operations.filter((operation) => operation === 'GnomadClinvar')).toHaveLength(1);
     },
   );
+
+  // https://github.com/cyanheads/gnomad-genetics-mcp-server/issues/85
+  it('retries a stalled ClinVar request inside the lookup budget when requestTimeoutMs is lowered', async () => {
+    const { operations } = fakeOperations({
+      GnomadVariantByRsid: ok({ variant }),
+      GnomadClinvar: hang,
+    });
+    const shortTimeoutSvc = new GnomadService({ ...getServerConfig(), requestTimeoutMs: 10_000 });
+    let settled: unknown;
+    void shortTimeoutSvc
+      .getVariant(
+        'rs527413419',
+        shortTimeoutSvc.resolveDatasetContext('gnomad_r4'),
+        createMockContext(),
+        {
+          startedAt: Date.now(),
+        },
+      )
+      .then(
+        (value) => {
+          settled = value;
+        },
+        (error: unknown) => {
+          settled = error;
+        },
+      );
+
+    await vi.advanceTimersByTimeAsync(CLINVAR_LOOKUP_BUDGET_MS);
+    expect(settled).toMatchObject({ variant_id: ID, clinvar: null, clinvar_unavailable: true });
+    expect(
+      operations.filter((operation) => operation === 'GnomadClinvar').length,
+    ).toBeGreaterThanOrEqual(2);
+  });
 
   // https://github.com/cyanheads/gnomad-genetics-mcp-server/issues/44
   it('skips the ClinVar request when the lookup budget is already spent', async () => {
@@ -2732,7 +2776,7 @@ describe('GnomadService.liftoverCandidates — the best-effort liftover hint', (
       4,
     ],
     ['a payload off the response schema', () => Response.json({ data: { l0: null } }), 4],
-    ['a stall past the call budget', (init) => hang(init), 2],
+    ['a stall past the call budget', (init) => hang(init), 1],
   ])('returns no candidates when gnomAD answers %s', async (_label, respond, fetches) => {
     const { fetch } = fakeLiftover((_request, init) => respond(init));
     const ctx = createMockContext();
@@ -3306,7 +3350,7 @@ describe("GnomadService.clinvarVariantIds — gnomAD's ClinVar mapping for a gen
       () => mapping([{ clinvar_variation_id: 4713084, variant_id: '17-43092191-CAT-C' }]),
       4,
     ],
-    ['a stall past the call budget', (init) => hang(init), 2],
+    ['a stall past the call budget', (init) => hang(init), 1],
   ])('answers unavailable when gnomAD answers %s', async (_label, respond, fetches) => {
     const { fetch } = fakeMapping(respond);
 
@@ -4518,5 +4562,360 @@ describe("GnomadService.listGeneVariants — each genetic-ancestry group's ac, a
       ),
     ).rejects.toBe(cancelled);
     expect(fetch).toHaveBeenCalledOnce();
+  });
+});
+
+// https://github.com/cyanheads/gnomad-genetics-mcp-server/issues/88
+describe('GnomadService.getVariant — single-position site coverage (#88)', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  const operationOf = (query: string) => /query\s+(\w+)/.exec(query)?.[1];
+  const fetchVariant = (id: string, dataset: Dataset) =>
+    svc.getVariant(id, svc.resolveDatasetContext(dataset), createMockContext());
+
+  it('selects all 11 coverage fields on exome and genome across VARIANT_QUERY, VARIANT_ONLY_QUERY, and VARIANT_BY_RSID_QUERY at zero extra requests', async () => {
+    const expected = {
+      exome: [...COVERAGE_TRACK_FIELDS],
+      genome: [...COVERAGE_TRACK_FIELDS],
+    };
+
+    const coordReqs = fakeVariantCoverage();
+    const coord = await fetchVariant('2-165389802-A-AT', 'gnomad_r4');
+    expect(coord?.coverage.exome?.mean_depth).toBe(30.435080792451437);
+    expect(coordReqs.map((r) => operationOf(r.query))).toEqual(['GnomadVariant']);
+    expect(selectedVariantCoverageFields(coordReqs[0]!.query)).toEqual(expected);
+
+    vi.restoreAllMocks();
+    const rsidReqs = fakeVariantCoverage();
+    const rsid = await fetchVariant('rs505151', 'gnomad_r4');
+    expect(rsid?.variant_id).toBe('1-55063514-G-A');
+    expect(rsid?.coverage.exome?.mean_depth).toBe(95.23473384527196);
+    expect(rsidReqs.map((r) => operationOf(r.query))).toEqual([
+      'GnomadVariantByRsid',
+      'GnomadClinvar',
+    ]);
+    expect(selectedVariantCoverageFields(rsidReqs[0]!.query)).toEqual(expected);
+
+    vi.restoreAllMocks();
+    const splitReqs = fakeVariantCoverage({ clinvarFails: true });
+    const split = await fetchVariant('1-55039974-G-T', 'gnomad_r4');
+    expect(split?.clinvar_unavailable).toBe(true);
+    expect(split?.coverage.exome?.mean_depth).toBe(56.13959972474064);
+    expect(splitReqs.map((r) => operationOf(r.query))).toEqual([
+      'GnomadVariant',
+      'GnomadVariantOnly',
+      'GnomadClinvar',
+    ]);
+    expect(selectedVariantCoverageFields(splitReqs[0]!.query)).toEqual(expected);
+    expect(selectedVariantCoverageFields(splitReqs[1]!.query)).toEqual(expected);
+  });
+
+  it('normalizes all four release families with exact unrounded floats and bit-for-bit parent coverage on subsets', async () => {
+    fakeVariantCoverage();
+
+    const r4 = await fetchVariant('1-55039974-G-T', 'gnomad_r4');
+    const r4Sub = await fetchVariant('1-55039974-G-T', 'gnomad_r4_non_ukb');
+    const r4Issue = await fetchVariant('2-165389802-A-AT', 'gnomad_r4');
+    const r4IssueSub = await fetchVariant('2-165389802-A-AT', 'gnomad_r4_non_ukb');
+    const r3 = await fetchVariant('1-55039974-G-T', 'gnomad_r3');
+    const r3Sub = await fetchVariant('1-55039974-G-T', 'gnomad_r3_non_cancer');
+    const r2 = await fetchVariant('1-55505647-G-T', 'gnomad_r2_1');
+    const r2Sub = await fetchVariant('1-55505647-G-T', 'gnomad_r2_1_non_cancer');
+    const exac = await fetchVariant('1-55505647-G-T', 'exac');
+
+    // gnomad_r4: median_depth null on both tracks, unrounded fractions preserved verbatim.
+    expect(r4?.coverage.exome?.median_depth).toBeNull();
+    expect(r4?.coverage.genome?.median_depth).toBeNull();
+    expect(r4?.coverage.exome?.fraction_over_100).toBe(0.18923807061250678);
+    expect(r4?.coverage.genome?.fraction_over_100).toBe(0.00022314579);
+    expect(r4Sub?.coverage).toEqual(r4?.coverage);
+
+    expect(r4Issue?.coverage.exome?.fraction_over_100).toBe(0.0008016997128382769);
+    expect(r4Issue?.coverage.genome?.fraction_over_100).toBe(0.000027893224);
+    expect(r4IssueSub?.coverage).toEqual(r4Issue?.coverage);
+
+    // gnomad_r3: exome unsupported (null), genome populated with median_depth = 34.
+    expect(r3?.coverage.exome).toBeNull();
+    expect(r3?.coverage.genome?.mean_depth).toBe(35.59847702992943);
+    expect(r3?.coverage.genome?.median_depth).toBe(34);
+    expect(r3Sub?.coverage).toEqual(r3?.coverage);
+
+    // gnomad_r2_1: both tracks populated with medians 91 and 35, exact 0 preserved on genome over_100.
+    expect(r2?.coverage.exome?.mean_depth).toBe(59.02837253454277);
+    expect(r2?.coverage.exome?.median_depth).toBe(91);
+    expect(r2?.coverage.genome?.mean_depth).toBe(35.68673718470301);
+    expect(r2?.coverage.genome?.median_depth).toBe(35);
+    expect(r2?.coverage.genome?.fraction_over_100).toBe(0);
+    expect(r2Sub?.coverage).toEqual(r2?.coverage);
+
+    // exac: exome populated with median_depth = 9, genome unsupported (null).
+    expect(exac?.coverage.exome).toEqual({
+      mean_depth: 18.7,
+      median_depth: 9,
+      fraction_over_1: 0.9952,
+      fraction_over_5: 0.8702,
+      fraction_over_10: 0.4631,
+      fraction_over_15: 0.2301,
+      fraction_over_20: 0.1677,
+      fraction_over_25: 0.1478,
+      fraction_over_30: 0.1376,
+      fraction_over_50: 0.1095,
+      fraction_over_100: 0.0737,
+    });
+    expect(exac?.coverage.genome).toBeNull();
+  });
+
+  it('keeps coverage availability independent of callsets on exome-only, genome-only, and chrY variants', async () => {
+    fakeVariantCoverage();
+
+    const exomeOnly = await fetchVariant('1-55039763-C-A', 'gnomad_r4');
+    expect(exomeOnly?.source).toEqual(['exome']);
+    expect(exomeOnly?.coverage.exome?.mean_depth).toBe(24.031377103948714);
+    expect(exomeOnly?.coverage.genome?.mean_depth).toBe(33.41266631335249);
+
+    const genomeOnly = await fetchVariant('1-55039784-C-G', 'gnomad_r4');
+    expect(genomeOnly?.source).toEqual(['genome']);
+    expect(genomeOnly?.coverage.exome?.mean_depth).toBe(35.69409409984581);
+    expect(genomeOnly?.coverage.genome?.mean_depth).toBe(34.96180022872444);
+
+    const chrY = await fetchVariant('Y-2786919-G-C', 'gnomad_r4');
+    expect(chrY?.coverage.exome?.mean_depth).toBe(9.882553728245687);
+    expect(chrY?.coverage.genome?.mean_depth).toBe(7.722615826615715);
+    expect(chrY?.coverage.genome?.fraction_over_50).toBe(0);
+    expect(chrY?.coverage.genome?.fraction_over_100).toBe(0);
+  });
+
+  it('collapses all-null track objects on chrX variants to null while keeping populated sibling tracks', async () => {
+    fakeVariantCoverage();
+
+    const r4X = await fetchVariant('X-38403555-G-A', 'gnomad_r4');
+    const r4XSub = await fetchVariant('X-38403555-G-A', 'gnomad_r4_non_ukb');
+    const r2X = await fetchVariant('X-38262808-G-A', 'gnomad_r2_1');
+
+    // Exome has calls on X-38403555-G-A, yet its upstream coverage object is all-null → null.
+    expect(r4X?.source).toEqual(['exome', 'genome']);
+    expect(r4X?.coverage.exome).toBeNull();
+    expect(r4X?.coverage.genome?.mean_depth).toBe(24.483696410141977);
+    expect(r4X?.coverage.genome?.fraction_over_100).toBe(0);
+    expect(r4XSub?.coverage).toEqual(r4X?.coverage);
+
+    expect(r2X?.coverage.exome).toBeNull();
+    expect(r2X?.coverage.genome?.mean_depth).toBe(22.69324654190399);
+    expect(r2X?.coverage.genome?.median_depth).toBe(21);
+  });
+
+  it('preserves a track carrying a single non-null 0 (including median: 0) without collapsing to null or fabricating other nulls', async () => {
+    const allNull = {
+      mean: null,
+      median: null,
+      over_1: null,
+      over_5: null,
+      over_10: null,
+      over_15: null,
+      over_20: null,
+      over_25: null,
+      over_30: null,
+      over_50: null,
+      over_100: null,
+    };
+    serveData({
+      variant: {
+        ...minimalVariant('1-100-A-T'),
+        coverage: {
+          exome: { ...allNull, mean: 0 },
+          genome: { ...allNull, median: 0, over_100: 0 },
+        },
+      },
+      clinvar_variant: null,
+    });
+
+    const record = await fetchVariant('1-100-A-T', 'gnomad_r4');
+    expect(record?.coverage.exome).toEqual({
+      mean_depth: 0,
+      median_depth: null,
+      fraction_over_1: null,
+      fraction_over_5: null,
+      fraction_over_10: null,
+      fraction_over_15: null,
+      fraction_over_20: null,
+      fraction_over_25: null,
+      fraction_over_30: null,
+      fraction_over_50: null,
+      fraction_over_100: null,
+    });
+    expect(record?.coverage.genome).toEqual({
+      mean_depth: null,
+      median_depth: 0,
+      fraction_over_1: null,
+      fraction_over_5: null,
+      fraction_over_10: null,
+      fraction_over_15: null,
+      fraction_over_20: null,
+      fraction_over_25: null,
+      fraction_over_30: null,
+      fraction_over_50: null,
+      fraction_over_100: 0,
+    });
+  });
+
+  it('normalizes legacy payloads omitting coverage cleanly to { exome: null, genome: null }', async () => {
+    serveData({ variant: minimalVariant('1-100-A-T'), clinvar_variant: null });
+
+    const record = await fetchVariant('1-100-A-T', 'gnomad_r4');
+    expect(record?.coverage).toEqual({ exome: null, genome: null });
+  });
+});
+
+// https://github.com/cyanheads/gnomad-genetics-mcp-server/issues/86
+describe('GnomadService.consumeGeneVariants — semaphore scope and local consumer retry guard (#86)', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('holds the concurrency semaphore slot through streaming and consumer staging', async () => {
+    const service = new GnomadService({ ...getServerConfig(), maxConcurrency: 2 });
+    const dsCtx = service.resolveDatasetContext('gnomad_r4');
+    const fetched: string[] = [];
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      const { variables } = JSON.parse(String(init?.body)) as { variables: { gene: string } };
+      fetched.push(variables.gene);
+      return Response.json({
+        data: {
+          gene: {
+            chrom: '1',
+            gene_id: 'ENSG00000169174',
+            symbol: variables.gene,
+            canonical_transcript_id: null,
+            mane_select_transcript: null,
+            variants: [
+              {
+                variant_id: '1-100-A-T',
+                consequence: 'missense_variant',
+                transcript_id: null,
+                lof: null,
+                flags: [],
+                exome: { ac: 1, an: 100, af: 0.01, homozygote_count: 0, filters: [] },
+                genome: null,
+                joint: null,
+              },
+            ],
+          },
+        },
+      });
+    });
+
+    const releaseFirst = Promise.withResolvers<void>();
+    const releaseSecond = Promise.withResolvers<void>();
+    const firstEntered = Promise.withResolvers<void>();
+    const secondEntered = Promise.withResolvers<void>();
+
+    const call1 = service.consumeGeneVariants(
+      { kind: 'gene', value: 'GENE1' },
+      {},
+      dsCtx,
+      createMockContext(),
+      async (stream) => {
+        for await (const _row of stream) {
+          // Consume row before holding slot in staging phase.
+        }
+        firstEntered.resolve();
+        await releaseFirst.promise;
+        return 1;
+      },
+    );
+
+    const call2 = service.consumeGeneVariants(
+      { kind: 'gene', value: 'GENE2' },
+      {},
+      dsCtx,
+      createMockContext(),
+      async (stream) => {
+        for await (const _row of stream) {
+          // Consume row before holding slot in staging phase.
+        }
+        secondEntered.resolve();
+        await releaseSecond.promise;
+        return 2;
+      },
+    );
+
+    await Promise.all([firstEntered.promise, secondEntered.promise]);
+    expect(fetched).toEqual(['GENE1', 'GENE2']);
+
+    // 3rd call cannot even start fetching while calls 1 and 2 are still inside their consumers.
+    const call3 = service.consumeGeneVariants(
+      { kind: 'gene', value: 'GENE3' },
+      {},
+      dsCtx,
+      createMockContext(),
+      async (stream) => {
+        let count = 0;
+        for await (const _row of stream) count += 1;
+        return count;
+      },
+    );
+
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(fetched).toEqual(['GENE1', 'GENE2']);
+
+    // Releasing call 1 frees a semaphore slot so call 3 starts fetching and completes.
+    releaseFirst.resolve();
+    expect(await call1).toBe(1);
+    expect(await call3).toBe(1);
+    expect(fetched).toEqual(['GENE1', 'GENE2', 'GENE3']);
+
+    releaseSecond.resolve();
+    expect(await call2).toBe(2);
+  });
+
+  it('never retries local consumer errors (including RateLimited canvas_capacity_exhausted)', async () => {
+    const service = new GnomadService(getServerConfig());
+    const dsCtx = service.resolveDatasetContext('gnomad_r4');
+    let fetches = 0;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
+      fetches += 1;
+      return Response.json({
+        data: {
+          region: {
+            variants: [
+              {
+                variant_id: '1-100-A-T',
+                consequence: 'missense_variant',
+                transcript_id: null,
+                lof: null,
+                flags: [],
+                exome: { ac: 1, an: 100, af: 0.01, homozygote_count: 0, filters: [] },
+                genome: null,
+                joint: null,
+              },
+            ],
+          },
+        },
+      });
+    });
+
+    const capacityError = new McpError(
+      JsonRpcErrorCode.RateLimited,
+      'Tenant canvas capacity exhausted',
+      { reason: 'canvas_capacity_exhausted' },
+    );
+
+    await expect(
+      service.consumeGeneVariants(
+        { kind: 'region', value: '1-100-200' },
+        {},
+        dsCtx,
+        createMockContext(),
+        async (stream) => {
+          for await (const _row of stream) {
+            throw capacityError;
+          }
+        },
+      ),
+    ).rejects.toBe(capacityError);
+
+    expect(fetches).toBe(1);
   });
 });

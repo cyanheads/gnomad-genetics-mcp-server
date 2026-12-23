@@ -18,6 +18,7 @@ import * as serviceModule from '@/services/gnomad/gnomad-service.js';
 import type { VariantRecord } from '@/services/gnomad/types.js';
 import { fakeFafVariants } from '../helpers/live-faf.js';
 import { SUBSET_REPLIES } from '../helpers/live-subsets.js';
+import { fakeVariantCoverage } from '../helpers/live-variant-coverage.js';
 import { minimalVariant } from '../helpers/minimal-variant.js';
 import { readResourceBody, resourceRecordOf, rpcErrorOf } from '../helpers/worker-resource-read.js';
 
@@ -54,6 +55,7 @@ function record(variantId: string): VariantRecord {
     source: ['exome'],
     flags: [],
     qc_status: 'pass',
+    coverage: { exome: null, genome: null },
     consequence: null,
     transcript_id: null,
     hgvsc: null,
@@ -559,6 +561,48 @@ describe('gnomad://variant resource — the filtering allele frequency (#64)', (
 
       expect(record).toMatchObject({ dataset, faf95, callsets: { exome: { faf95: exomeFaf95 } } });
       expect(record).toEqual((tool.structuredContent as { found: unknown[] }).found[0]);
+    },
+  );
+});
+
+// https://github.com/cyanheads/gnomad-genetics-mcp-server/issues/88
+describe('gnomad://variant resource — site coverage (#88)', () => {
+  const readRecord = async (uri: string) =>
+    resourceRecordOf(await readResourceBody(variantResource, uri));
+
+  it('documents site coverage, gnomad_r4 null median_depth, and subset parent-release coverage in its description', () => {
+    expect(variantResource.description).toContain(
+      'site-level exome and genome read-depth coverage',
+    );
+    expect(variantResource.description).toContain(
+      'median_depth is null on gnomad_r4 and gnomad_r4_non_ukb (use gnomad_get_coverage for a median there)',
+    );
+    expect(variantResource.description).toContain(
+      "subset datasets return their parent release's coverage over all of the parent's samples",
+    );
+  });
+
+  it.each([
+    ['gnomad_r4', '2-165389802-A-AT'],
+    ['gnomad_r4_non_ukb', '2-165389802-A-AT'],
+    ['gnomad_r3', '1-55039974-G-T'],
+    ['gnomad_r3_non_cancer', '1-55039974-G-T'],
+    ['gnomad_r2_1', '1-55505647-G-T'],
+    ['gnomad_r2_1_non_cancer', '1-55505647-G-T'],
+    ['exac', '1-55505647-G-T'],
+    ['gnomad_r4', 'X-38403555-G-A'],
+  ] as const)(
+    'returns the same site coverage as gnomad_get_variant on %s %s',
+    async (dataset, variantId) => {
+      fakeVariantCoverage();
+      serviceModule.initGnomadService({} as never, {} as never);
+
+      const record = await readRecord(`gnomad://variant/${dataset}/${variantId}`);
+      const tool = await runToolContract(gnomadGetVariant, { variants: [variantId], dataset });
+
+      const [found] = (tool.structuredContent as { found: VariantRecord[] }).found;
+      expect(record.coverage).toEqual(found?.coverage);
+      expect(record).toEqual(found);
     },
   );
 });

@@ -3,7 +3,8 @@
  * variants: AC/AN/AF overall and per genetic-ancestry group, the filtering
  * allele frequency (FAF95), homozygote/hemizygote counts, quality flags,
  * per-callset counts, FAF95, and QC filters with the
- * record's qc_status, the most severe transcript consequence and the one on the
+ * record's qc_status, single-position exome and genome read-depth coverage,
+ * the most severe transcript consequence and the one on the
  * gene's primary transcript, in-silico predictors, and joined
  * ClinVar significance. The batch is dispatched
  * concurrently under GnomadService's upstream-concurrency cap, with per-item
@@ -90,6 +91,26 @@ const Callset = z
   })
   .nullable()
   .describe('Null when this callset does not carry the variant.');
+
+/** Terse per-metric labels; the cross-field rules sit once on `coverage`. */
+const variantFractionOver = (depth: number) =>
+  z.number().nullable().describe(`Fraction ≥${depth}×.`);
+
+const VariantTrackCoverage = z
+  .object({
+    mean_depth: z.number().nullable().describe('Mean depth.'),
+    median_depth: z.number().nullable().describe('Median depth.'),
+    fraction_over_1: variantFractionOver(1),
+    fraction_over_5: variantFractionOver(5),
+    fraction_over_10: variantFractionOver(10),
+    fraction_over_15: variantFractionOver(15),
+    fraction_over_20: variantFractionOver(20),
+    fraction_over_25: variantFractionOver(25),
+    fraction_over_30: variantFractionOver(30),
+    fraction_over_50: variantFractionOver(50),
+    fraction_over_100: variantFractionOver(100),
+  })
+  .nullable();
 
 const InSilico = z
   .object({
@@ -208,6 +229,14 @@ const VariantRecordSchema = z
       .describe('Which gnomAD callset(s) carry this variant.'),
     flags: z.array(z.string()).describe('Quality flags (e.g. lcr, segdup, lc_lof).'),
     qc_status: QcStatus,
+    coverage: z
+      .object({
+        exome: VariantTrackCoverage.describe('Exome site coverage; null when unreported.'),
+        genome: VariantTrackCoverage.describe('Genome site coverage; null when unreported.'),
+      })
+      .describe(
+        "Single-position read depth and unrounded sample fractions (≥1×–100×) per track, independent of which callsets carry the variant. A null track is unsupported (gnomad_r3 exome, exac genome) or unmeasured at this site — unknown callability, not zero depth. median_depth is null on gnomad_r4 and gnomad_r4_non_ukb (use gnomad_get_coverage for a median there). Subset datasets return their parent release's coverage over all of the parent's samples.",
+      ),
     consequence: z
       .string()
       .nullable()
@@ -323,7 +352,7 @@ type VariantLookupOutcome =
 
 export const gnomadGetVariant = tool('gnomad_get_variant', {
   title: 'gnomad-genetics-mcp-server: get variant',
-  description: `Fetch the full gnomAD population record for one or more variants: allele count, number, and frequency overall and per genetic-ancestry group, homozygote and hemizygote counts, the filtering allele frequency (faf95) — the value to test against a disease threshold such as ACMG/AMP BA1 or BS1, which raw AF is not — quality flags, each callset's own counts and QC filters, the most severe consequence with its HGVS and LOFTEE call beside the same on the gene's MANE Select (else canonical) transcript, gnomAD's manual LoF curations, in-silico scores, and joined ClinVar significance. On gnomad_r4 the overall counts and joint_populations read gnomAD's joint exome + genome data; every other dataset, gnomad_r4_non_ukb and the other subsets included, publishes no joint data, so its overall counts sum the callsets carrying the variant, a QC-failed one included, and joint_populations is empty. qc_status follows gnomAD's browser: pass when at least one callset carrying the variant passed QC, filtered when none did — the browser hides these by default — so treat a filtered variant's counts as low-confidence rather than an observed frequency. Accepts up to ${MAX_VARIANT_BATCH} IDs with partial success: every declared reason except incoherent_build is reported per item in failed[], with its recovery hint, without failing the other IDs. A coordinate ID carries no build: an absent one whose string also lifts over from the other build fails as variant_not_found_other_build, with the lifted IDs in candidates, while a string valid on both builds can name a different variant on each, which no not-found path can see — so keep IDs on the dataset's build. variant_not_found means the variant is not in the chosen dataset — pair with gnomad_get_coverage to confirm the position is callable before concluding true absence.\nData source: gnomAD (Broad Institute) — https://gnomad.broadinstitute.org/`,
+  description: `Fetch the full gnomAD population record for one or more variants: allele count, number, and frequency overall and per genetic-ancestry group, homozygote and hemizygote counts, the filtering allele frequency (faf95) — the value to test against a disease threshold such as ACMG/AMP BA1 or BS1, which raw AF is not — quality flags, each callset's own counts and QC filters, site-level exome and genome read-depth coverage, the most severe consequence with its HGVS and LOFTEE call beside the same on the gene's MANE Select (else canonical) transcript, gnomAD's manual LoF curations, in-silico scores, and joined ClinVar significance. On gnomad_r4 the overall counts and joint_populations read gnomAD's joint exome + genome data; every other dataset, gnomad_r4_non_ukb and the other subsets included, publishes no joint data, so its overall counts sum the callsets carrying the variant, a QC-failed one included, and joint_populations is empty. qc_status follows gnomAD's browser: pass when at least one callset carrying the variant passed QC, filtered when none did — the browser hides these by default — so treat a filtered variant's counts as low-confidence rather than an observed frequency. Accepts up to ${MAX_VARIANT_BATCH} IDs with partial success: every declared reason except incoherent_build is reported per item in failed[], with its recovery hint, without failing the other IDs. A coordinate ID carries no build: an absent one whose string also lifts over from the other build fails as variant_not_found_other_build, with the lifted IDs in candidates, while a string valid on both builds can name a different variant on each, which no not-found path can see — so keep IDs on the dataset's build. variant_not_found means the variant is not in the chosen dataset — pair with gnomad_get_coverage to confirm the position is callable before concluding true absence, or for multi-base coverage targets.\nData source: gnomAD (Broad Institute) — https://gnomad.broadinstitute.org/`,
   annotations: { readOnlyHint: true, openWorldHint: true, idempotentHint: true },
   input: z.object({
     variants: z
@@ -587,6 +616,14 @@ export const gnomadGetVariant = tool('gnomad_get_variant', {
       >,
     ) =>
       `HGVSc ${escapeMarkdownInline(t.hgvsc ?? 'none')} | HGVSp ${escapeMarkdownInline(t.hgvsp ?? 'none')} | LoF ${escapeMarkdownInline(t.lof ?? 'none')} | LoF filter ${escapeMarkdownInline(t.lof_filter ?? 'none')} | LoF flags ${escapeMarkdownInline(t.lof_flags ?? 'none')}`;
+    const covNum = (v: number | null) => (v != null ? String(v) : 'Not available');
+    const formatCoverage = (
+      name: 'exome' | 'genome',
+      track: z.infer<typeof VariantTrackCoverage>,
+    ) =>
+      track
+        ? `**Site coverage (${name}):** mean ${covNum(track.mean_depth)} | median ${covNum(track.median_depth)} | frac ≥1×=${covNum(track.fraction_over_1)} 5×=${covNum(track.fraction_over_5)} 10×=${covNum(track.fraction_over_10)} 15×=${covNum(track.fraction_over_15)} 20×=${covNum(track.fraction_over_20)} 25×=${covNum(track.fraction_over_25)} 30×=${covNum(track.fraction_over_30)} 50×=${covNum(track.fraction_over_50)} 100×=${covNum(track.fraction_over_100)}`
+        : `**Site coverage (${name}):** Not available`;
     const lines: string[] = [`**Dataset:** ${result.dataset} (${result.reference_genome})`];
     for (const v of result.found) {
       lines.push(
@@ -635,6 +672,10 @@ export const gnomadGetVariant = tool('gnomad_get_variant', {
           lines.push(`${group(name, callset)} | filters ${qcFilters(callset.filters)}${faf}`);
         }
       }
+      lines.push(
+        formatCoverage('exome', v.coverage.exome),
+        formatCoverage('genome', v.coverage.genome),
+      );
       if (v.populations.length) {
         lines.push('**Per-ancestry:**');
         for (const p of v.populations) {

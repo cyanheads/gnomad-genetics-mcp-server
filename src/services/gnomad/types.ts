@@ -150,6 +150,25 @@ export interface LofCuration {
   verdict: string;
 }
 
+/**
+ * Single-position sequencing coverage for one callset track on a variant record.
+ * Field names match {@link CoverageSummary}. `median_depth` is null on
+ * `gnomad_r4` and `gnomad_r4_non_ukb`; fraction fields carry unrounded floats.
+ */
+export interface VariantTrackCoverage {
+  fraction_over_1: number | null;
+  fraction_over_5: number | null;
+  fraction_over_10: number | null;
+  fraction_over_15: number | null;
+  fraction_over_20: number | null;
+  fraction_over_25: number | null;
+  fraction_over_30: number | null;
+  fraction_over_50: number | null;
+  fraction_over_100: number | null;
+  mean_depth: number | null;
+  median_depth: number | null;
+}
+
 /** The full population record gnomad_get_variant returns per variant. */
 export interface VariantRecord {
   /**
@@ -166,6 +185,12 @@ export interface VariantRecord {
   /** True when the ClinVar lookup failed; false when it succeeded, with or without an entry. */
   clinvar_unavailable: boolean;
   consequence: string | null;
+  /**
+   * Single-position coverage per callset track, independent of which callsets
+   * carry the variant. Null for an unsupported or unmeasured track (unknown
+   * callability, not zero depth); subsets carry their parent release's coverage.
+   */
+  coverage: Record<CallsetSource, VariantTrackCoverage | null>;
   dataset: Dataset;
   /**
    * gnomAD's joint FAF95 wherever it publishes a joint record (its value null

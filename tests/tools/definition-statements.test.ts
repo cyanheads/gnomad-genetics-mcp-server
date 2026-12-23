@@ -55,6 +55,21 @@ const ONCE: { definition: AnyToolDefinition; rule: string; pattern: RegExp }[] =
     rule: "that transcript_id's consequence can sit on a minor isoform",
     pattern: /can be a minor isoform/,
   },
+  {
+    definition: gnomadGetVariant,
+    rule: 'that a null coverage track is unknown callability, not zero depth',
+    pattern: /unknown callability, not zero depth/,
+  },
+  {
+    definition: gnomadGetVariant,
+    rule: 'that median_depth is null on gnomad_r4 and gnomad_r4_non_ukb',
+    pattern: /median_depth is null on gnomad_r4/,
+  },
+  {
+    definition: gnomadGetVariant,
+    rule: 'that subset site coverage reads the parent release',
+    pattern: /parent release's coverage/,
+  },
   { definition: gnomadGetGeneConstraint, rule: 'the build rule', pattern: BUILD_RULE },
   {
     definition: gnomadGetGeneConstraint,
@@ -200,6 +215,21 @@ describe('each caveat that changes how a value reads still reaches tools/list (#
     [gnomadGetVariant, 'the joint AN', /joint AN[^.]*every callable sample/],
     [gnomadGetVariant, 'FAF rather than raw AF for BA1/BS1', /BA1 or BS1[^.]*raw AF/],
     [gnomadGetVariant, 'absence paired with coverage', /gnomad_get_coverage/],
+    [
+      gnomadGetVariant,
+      'null coverage track as unknown callability',
+      /null track[^.]*unknown callability, not zero depth/,
+    ],
+    [
+      gnomadGetVariant,
+      'null median_depth on gnomad_r4 and gnomad_r4_non_ukb',
+      /median_depth is null on gnomad_r4 and gnomad_r4_non_ukb/,
+    ],
+    [
+      gnomadGetVariant,
+      'subset site coverage from parent release',
+      /Subset datasets[^.]*parent release's coverage/,
+    ],
     [gnomadGetGeneConstraint, 'the subset constraint routing', /subsets?[^.]*parent/],
     [gnomadGetGeneConstraint, 'pLI as the exac measure', /on exac[^.]*pLI is the intolerance/],
     [

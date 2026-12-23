@@ -1,0 +1,95 @@
+{
+  "_about": "Verified live HTTP 500 GraphQL error replies for gnomad_list_gene_variants regions exceeding gnomAD's ~30,000-variant ceiling across release families, captured 2026-12-23 from https://gnomad.broadinstitute.org/api (cyanheads/gnomad-genetics-mcp-server#84).",
+  "replies": {
+    "gnomad_r4:1-125000000-127499999": {
+      "dataset": "gnomad_r4",
+      "referenceGenome": "GRCh38",
+      "region": "1-125000000-127499999",
+      "spanBp": 2499999,
+      "status": 500,
+      "body": {
+        "errors": [
+          {
+            "message": "This region has too many variants to display. Select a smaller region to view variants."
+          }
+        ],
+        "data": null
+      }
+    },
+    "gnomad_r4:1-125000000-125100000": {
+      "dataset": "gnomad_r4",
+      "referenceGenome": "GRCh38",
+      "region": "1-125000000-125100000",
+      "spanBp": 100000,
+      "status": 500,
+      "body": {
+        "errors": [
+          {
+            "message": "This region has too many variants to display. Select a smaller region to view variants."
+          }
+        ],
+        "data": null
+      }
+    },
+    "gnomad_r4:1-55010000-55110000": {
+      "dataset": "gnomad_r4",
+      "referenceGenome": "GRCh38",
+      "region": "1-55010000-55110000",
+      "spanBp": 100000,
+      "status": 500,
+      "body": {
+        "errors": [
+          {
+            "message": "This region has too many variants to display. Select a smaller region to view variants."
+          }
+        ],
+        "data": null
+      }
+    },
+    "gnomad_r4_non_ukb:1-125000000-125100000": {
+      "dataset": "gnomad_r4_non_ukb",
+      "referenceGenome": "GRCh38",
+      "region": "1-125000000-125100000",
+      "spanBp": 100000,
+      "status": 500,
+      "body": {
+        "errors": [
+          {
+            "message": "This region has too many variants to display. Select a smaller region to view variants."
+          }
+        ],
+        "data": null
+      }
+    },
+    "gnomad_r3:1-55010000-55210000": {
+      "dataset": "gnomad_r3",
+      "referenceGenome": "GRCh38",
+      "region": "1-55010000-55210000",
+      "spanBp": 200000,
+      "status": 500,
+      "body": {
+        "errors": [
+          {
+            "message": "This region has too many variants to display. Select a smaller region to view variants."
+          }
+        ],
+        "data": null
+      }
+    },
+    "gnomad_r2_1:1-55500000-56500000": {
+      "dataset": "gnomad_r2_1",
+      "referenceGenome": "GRCh37",
+      "region": "1-55500000-56500000",
+      "spanBp": 1000000,
+      "status": 500,
+      "body": {
+        "errors": [
+          {
+            "message": "This region has too many variants to display. Select a smaller region to view variants."
+          }
+        ],
+        "data": null
+      }
+    }
+  }
+}

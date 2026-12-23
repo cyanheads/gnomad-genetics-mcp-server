@@ -187,6 +187,14 @@ describe.each(REGION_TOOLS)('%s — region forms outside what gnomAD serves', (_
       });
       expect(error.data.recovery?.hint).toBe(declared('region_too_large'));
       expect(textOf(result)).toContain(declared('region_too_large').replaceAll('~', '\\~'));
+      if (tool === gnomadListGeneVariants) {
+        expect(error.data.recovery?.hint).toContain('~25–50 kb on gnomad_r4 and gnomad_r4_non_ukb');
+        expect(error.data.recovery?.hint).toContain('~50–100 kb on gnomad_r3');
+        expect(error.data.recovery?.hint).toContain('~250 kb on gnomad_r2_1');
+        expect(error.data.recovery?.hint).toContain('under 2,500,000 bp on exac');
+      } else {
+        expect(error.data.recovery?.hint).not.toContain('~25–50 kb');
+      }
       expect(requests).toHaveLength(0);
     },
   );

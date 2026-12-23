@@ -139,7 +139,7 @@ describe('row tool listings name the dataframe tools only while the canvas is on
 describe('server-authored definition bytes stay within each tool ceiling (#83)', () => {
   /** serverAuthoredBytes of each definition on the trimmed surface, canvas on and the drop tool enabled. */
   const MEASURED_BYTES: Record<string, number> = {
-    gnomad_get_variant: 11_030,
+    gnomad_get_variant: 12_004,
     gnomad_list_gene_variants: 13_608,
     gnomad_get_gene_constraint: 5_625,
     gnomad_get_coverage: 5_156,

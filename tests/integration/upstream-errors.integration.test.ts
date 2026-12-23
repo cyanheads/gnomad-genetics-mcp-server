@@ -9,6 +9,7 @@
  * @module tests/integration/upstream-errors.integration.test
  */
 
+import { readFileSync } from 'node:fs';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -77,6 +78,17 @@ function declared(tool: RegionTool, reason: string): string {
 
 const TOO_MANY_VARIANTS =
   'This region has too many variants to display. Select a smaller region to view variants.';
+/** Verified live HTTP 500 region-too-large replies captured across release families (#84). */
+const LIVE_REGION_TOO_LARGE = (
+  JSON.parse(
+    readFileSync(new URL('../fixtures/gnomad-region-too-large.live.json', import.meta.url), 'utf8'),
+  ) as {
+    replies: Record<
+      string,
+      { dataset: string; region: string; status: number; body: Record<string, unknown> }
+    >;
+  }
+).replies;
 /** The sanitized transient message once the retry loop gives up. */
 const RETRIED_OUT = 'gnomAD is unavailable or rate-limited. (failed after 4 attempts)';
 
@@ -113,6 +125,46 @@ describe('gnomad_list_gene_variants — a region gnomAD refuses for its variant 
     expect(text).toContain('reason region_too_large · not retryable');
     expect(requests).toHaveLength(1);
     expect(requests[0]?.variables).toMatchObject({ chrom: '1', start: 1000000, stop: 3400000 });
+  });
+
+  // https://github.com/cyanheads/gnomad-genetics-mcp-server/issues/84
+  it.each(Object.entries(LIVE_REGION_TOO_LARGE))(
+    'surfaces per-release sub-region spans on both surfaces for live HTTP 500 capture %s',
+    async (_key, capture) => {
+      fakeGnomad({ status: capture.status, body: capture.body });
+      const tool = gnomadListGeneVariants;
+      const hint = declared(tool, 'region_too_large');
+
+      const result = await call(tool, { region: capture.region, dataset: capture.dataset });
+
+      expect(result.isError).toBe(true);
+      expect(errorOf(result)).toEqual({
+        code: JsonRpcErrorCode.ValidationError,
+        message: TOO_MANY_VARIANTS,
+        data: {
+          reason: 'region_too_large',
+          retryable: false,
+          recovery: { hint },
+        },
+      });
+      expect(hint).toContain('~25–50 kb on gnomad_r4 and gnomad_r4_non_ukb');
+      expect(hint).toContain('halve again in dense loci');
+      expect(hint).toContain('~50–100 kb on gnomad_r3');
+      expect(hint).toContain('~250 kb on gnomad_r2_1');
+      expect(hint).toContain('under 2,500,000 bp on exac');
+      const text = textOf(result);
+      expect(text).toContain(TOO_MANY_VARIANTS);
+      expect(text).toContain(hint.replaceAll('~', '\\~'));
+      expect(requests).toHaveLength(1);
+    },
+  );
+
+  // https://github.com/cyanheads/gnomad-genetics-mcp-server/issues/84
+  it('keeps gnomad_get_coverage region_too_large recovery span-only', () => {
+    const coverageHint = declared(gnomadGetCoverage, 'region_too_large');
+    expect(coverageHint).toContain('under 2,500,000 bp');
+    expect(coverageHint).not.toContain('~25–50 kb');
+    expect(coverageHint).not.toContain('30,000');
   });
 
   it('keeps a successful region answer unchanged', async () => {

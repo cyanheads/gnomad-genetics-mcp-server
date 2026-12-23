@@ -298,3 +298,27 @@ describe('gnomad_variant_triage prompt — the filtering allele frequency (#64)'
     expect(step1).toContain('a null `faf95` gives nothing to compare, not a pass');
   });
 });
+
+// https://github.com/cyanheads/gnomad-genetics-mcp-server/issues/88
+describe('gnomad_variant_triage prompt — site coverage (#88)', () => {
+  it.each(['2-165389802-A-AT', 'rs505151'])(
+    'reads site coverage from step 1 on found variants while retaining step 3 for absent variants, gnomad_r4 medians, and surrounding regions (%s)',
+    async (variant) => {
+      const text = await renderText({ variant, dataset: 'gnomad_r4' });
+      const step1 = text.slice(text.indexOf('1. **Population frequency.**'), text.indexOf('\n2. '));
+      const step3 = text.slice(
+        text.indexOf('3. **Callability check'),
+        text.indexOf('\nSynthesize:'),
+      );
+
+      expect(step1).toContain('`coverage` (`coverage.exome` and `coverage.genome`)');
+      expect(step1).toContain('`median_depth` is null on `gnomad_r4` and `gnomad_r4_non_ukb`');
+      expect(step1).toContain("subsets carry their parent release's coverage");
+
+      expect(step3).toContain('A found variant already carries site-level `coverage` in step 1');
+      expect(step3).toContain('`variant_not_found` or a settled `variant_not_found_other_build`');
+      expect(step3).toContain('`gnomad_r4` median depth or coverage over the surrounding region');
+      expect(step3).toContain('gnomad_get_coverage(');
+    },
+  );
+});

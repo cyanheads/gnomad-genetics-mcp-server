@@ -96,11 +96,21 @@ afterEach(async () => {
   await canvas.shutdown(createMockContext({ tenantId: 'default' }));
 });
 
+async function* asAsyncIterable<T>(items: readonly T[]): AsyncGenerator<T> {
+  for (const item of items) yield item;
+}
+
 /** Serve a fixed variant list from the gnomAD service, with the real build derivation. */
 function serveVariants(rows: GeneVariantRow[]) {
   vi.spyOn(gnomadModule, 'getGnomadService').mockReturnValue({
     resolveDatasetContext: realService.resolveDatasetContext.bind(realService),
-    listGeneVariants: async () => rows,
+    consumeGeneVariants: async (
+      _target: unknown,
+      _filters: unknown,
+      _dsCtx: unknown,
+      _ctx: unknown,
+      consumer: (stream: AsyncIterable<GeneVariantRow>) => Promise<unknown>,
+    ) => consumer(asAsyncIterable(rows)),
   } as never);
 }
 
@@ -1004,11 +1014,17 @@ describe("a populations call stages each of its dataset's groups ×3 after every
     const cancelled = new Error('client cancelled');
     vi.spyOn(gnomadModule, 'getGnomadService').mockReturnValue({
       resolveDatasetContext: realService.resolveDatasetContext.bind(realService),
-      listGeneVariants: async (...args: Parameters<GnomadService['listGeneVariants']>) => {
-        const rows = await realService.listGeneVariants(...args);
-        if (at === 'answer') controller.abort(cancelled);
-        return rows;
-      },
+      consumeGeneVariants: async (
+        target: Parameters<GnomadService['consumeGeneVariants']>[0],
+        filters: Parameters<GnomadService['consumeGeneVariants']>[1],
+        dsCtx: Parameters<GnomadService['consumeGeneVariants']>[2],
+        ctx: Parameters<GnomadService['consumeGeneVariants']>[3],
+        consumer: Parameters<GnomadService['consumeGeneVariants']>[4],
+      ) =>
+        realService.consumeGeneVariants(target, filters, dsCtx, ctx, async (stream) => {
+          if (at === 'answer') controller.abort(cancelled);
+          return consumer(stream);
+        }),
     } as never);
     if (at === 'acquire') {
       const acquire = canvas.acquire.bind(canvas);
@@ -1074,5 +1090,167 @@ describe("a populations call stages each of its dataset's groups ×3 after every
 
     await expect(list()).rejects.toBe(cancelled);
     expect(registry.countForTenant('default')).toBe(0);
+  });
+
+  // https://github.com/cyanheads/gnomad-genetics-mcp-server/issues/86
+  it('drops a freshly minted canvas on mid-stream failure so no tenant slot leaks (#86)', async () => {
+    const encoder = new TextEncoder();
+    const base = POPULATION_LISTS[R2_PCSK9]!.body as {
+      data: { gene: { variants: RawRow[]; [k: string]: unknown } };
+    };
+    const big = repeated(R2_PCSK9, 5)[R2_PCSK9]!.body as typeof base;
+    const prefix = JSON.stringify(big).slice(0, -100);
+    let fetches = 0;
+    vi.spyOn(gnomadModule, 'getGnomadService').mockReturnValue(realService);
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
+      fetches += 1;
+      return new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            // Exceeds STAGING_CHARS (14,000) so a fresh canvas is minted, then fails deterministically.
+            controller.enqueue(encoder.encode(prefix));
+            controller.close();
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    });
+
+    vi.useFakeTimers();
+    try {
+      const outcome = call(gnomadListGeneVariants, {
+        gene: 'PCSK9',
+        dataset: 'gnomad_r2_1',
+        populations: true,
+      });
+      for (let i = 0; i < 6; i += 1) await vi.advanceTimersByTimeAsync(15_000);
+      const result = await outcome;
+      expect(result.isError).toBe(true);
+      expect(
+        (result.structuredContent as { error: { data: { reason: string } } }).error.data.reason,
+      ).toBe('invalid_upstream_response');
+      expect(fetches).toBe(4);
+      expect(registry.countForTenant('default')).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // https://github.com/cyanheads/gnomad-genetics-mcp-server/issues/86
+  it('rolls back a reused canvas_id without corrupting prior data on mid-stream error (#86)', async () => {
+    const encoder = new TextEncoder();
+    // First stage a valid table of 25 rows.
+    fakePopulationLists(repeated(R2_PCSK9, 5));
+    vi.spyOn(gnomadModule, 'getGnomadService').mockReturnValue(realService);
+    const first = await call(gnomadListGeneVariants, {
+      gene: 'PCSK9',
+      dataset: 'gnomad_r2_1',
+      populations: true,
+    });
+    const canvasId = sc(first).canvas_id as string;
+    expect(await stagedCount(canvasId, 'gene_variants')).toBe(25);
+
+    // Second call on the same canvas_id streams past STAGING_CHARS, then fails with a deterministic GraphQL error after data.
+    const bigBody = repeated(R2_PCSK9, 5)[R2_PCSK9]!.body as { data: unknown };
+    const erroredPayload = JSON.stringify({
+      data: bigBody.data,
+      errors: [{ message: 'Query complexity exceeded' }],
+    });
+    let fetches = 0;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
+      fetches += 1;
+      return new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode(erroredPayload));
+            controller.close();
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    });
+
+    const failed = await call(gnomadListGeneVariants, {
+      gene: 'PCSK9',
+      dataset: 'gnomad_r2_1',
+      populations: true,
+      canvas_id: canvasId,
+    });
+    expect(failed.isError).toBe(true);
+    expect(
+      (failed.structuredContent as { error: { data: { reason: string } } }).error.data.reason,
+    ).toBe('graphql_error');
+    expect(fetches).toBe(1);
+    // Prior 25-row table stays completely intact via DuckDB transaction rollback.
+    expect(await stagedCount(canvasId, 'gene_variants')).toBe(25);
+  });
+
+  // https://github.com/cyanheads/gnomad-genetics-mcp-server/issues/86
+  it('fails canvas_capacity_exhausted in 1 upstream fetch without retrying gnomAD (#86)', async () => {
+    const bigBody = repeated(R2_PCSK9, 5)[R2_PCSK9]!.body;
+    let fetches = 0;
+    vi.spyOn(gnomadModule, 'getGnomadService').mockReturnValue(realService);
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
+      fetches += 1;
+      return Response.json(bigBody);
+    });
+
+    // Fill the tenant's 2 canvas slots.
+    for (let i = 0; i < 2; i += 1) {
+      const ok = await call(gnomadListGeneVariants, {
+        gene: 'PCSK9',
+        dataset: 'gnomad_r2_1',
+        populations: true,
+      });
+      expect(ok.isError).toBeFalsy();
+    }
+    expect(fetches).toBe(2);
+
+    // 3rd call hits canvas_capacity_exhausted (RateLimited) — must NOT retry gnomAD!
+    const refused = await call(gnomadListGeneVariants, {
+      gene: 'PCSK9',
+      dataset: 'gnomad_r2_1',
+      populations: true,
+    });
+    expect(refused.isError).toBe(true);
+    expect(
+      (refused.structuredContent as { error: { data: { reason: string } } }).error.data.reason,
+    ).toBe('canvas_capacity_exhausted');
+    expect(fetches).toBe(3);
+    expect(registry.countForTenant('default')).toBe(2);
+  });
+
+  // https://github.com/cyanheads/gnomad-genetics-mcp-server/issues/86
+  it('recovers cleanly when attempt 1 fails transiently after data and attempt 2 succeeds, leaking 0 canvases (#86)', async () => {
+    const bigBody = repeated(R2_PCSK9, 5)[R2_PCSK9]!.body as { data: unknown };
+    let fetches = 0;
+    vi.spyOn(gnomadModule, 'getGnomadService').mockReturnValue(realService);
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
+      fetches += 1;
+      if (fetches === 1) {
+        return Response.json({
+          data: bigBody.data,
+          errors: [{ message: 'Service overloaded' }],
+        });
+      }
+      return Response.json(bigBody);
+    });
+
+    vi.useFakeTimers();
+    try {
+      const pendingCall = call(gnomadListGeneVariants, {
+        gene: 'PCSK9',
+        dataset: 'gnomad_r2_1',
+        populations: true,
+      });
+      await vi.advanceTimersByTimeAsync(5_000);
+      const result = await pendingCall;
+      expect(result.isError).toBeFalsy();
+      expect(sc(result)).toMatchObject({ spilled: true, table_name: 'gene_variants', total: 25 });
+      expect(fetches).toBe(2);
+      expect(registry.countForTenant('default')).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

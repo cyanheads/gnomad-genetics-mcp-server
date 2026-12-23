@@ -8,6 +8,7 @@ import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { describe, expect, it } from 'vitest';
 import { gnomadDataframeQuery } from '@/mcp-server/tools/definitions/gnomad-dataframe-query.tool.js';
 import { gnomadGetCoverage } from '@/mcp-server/tools/definitions/gnomad-get-coverage.tool.js';
+import { gnomadGetVariant } from '@/mcp-server/tools/definitions/gnomad-get-variant.tool.js';
 import { gnomadListGeneVariants } from '@/mcp-server/tools/definitions/gnomad-list-gene-variants.tool.js';
 import { gnomadSearchClinvar } from '@/mcp-server/tools/definitions/gnomad-search-clinvar.tool.js';
 
@@ -198,6 +199,78 @@ describe('Markdown output preserves upstream values', () => {
     const text = result.content.map((block) => ('text' in block ? block.text : '')).join('\n');
     expect(text).toContain(
       '**Gene:** PCSK9\\* | **Filters:** clinical_significance=risk \\*factor\\*, min_review_stars=2',
+    );
+  });
+
+  // https://github.com/cyanheads/gnomad-genetics-mcp-server/issues/88
+  it('renders gnomad_get_variant site coverage with all 11 unrounded fields, null median_depth, and null tracks', async () => {
+    const output = {
+      dataset: 'gnomad_r4',
+      reference_genome: 'GRCh38',
+      failed: [],
+      found: [
+        {
+          variant_id: 'X-38403555-G-A',
+          rsids: [],
+          reference_genome: 'GRCh38',
+          dataset: 'gnomad_r4',
+          ac: 446575,
+          an: 1139115,
+          af: 446575 / 1139115,
+          homozygote_count: 64181,
+          hemizygote_count: 140690,
+          faf95: null,
+          populations: [],
+          joint_populations: [],
+          callsets: { exome: null, genome: null },
+          source: [],
+          flags: [],
+          qc_status: 'pass' as const,
+          coverage: {
+            exome: null,
+            genome: {
+              mean_depth: 24.483696410141977,
+              median_depth: null,
+              fraction_over_1: 0.9958718,
+              fraction_over_5: 0.9945748,
+              fraction_over_10: 0.953767,
+              fraction_over_15: 0.81537473,
+              fraction_over_20: 0.60162896,
+              fraction_over_25: 0.45852277,
+              fraction_over_30: 0.3550389,
+              fraction_over_50: 0.013291121,
+              fraction_over_100: 0,
+            },
+          },
+          consequence: 'intron_variant',
+          transcript_id: null,
+          hgvsc: null,
+          hgvsp: null,
+          lof: null,
+          lof_filter: null,
+          lof_flags: null,
+          primary_transcript: null,
+          gene_symbol: null,
+          lof_curations: [],
+          in_silico: [],
+          clinvar: null,
+          clinvar_unavailable: false,
+        },
+      ],
+    };
+    const result = await runToolContract(
+      { ...gnomadGetVariant, handler: async () => output },
+      { variants: ['X-38403555-G-A'] },
+    );
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toEqual(output);
+    const lines = result.content
+      .map((block) => ('text' in block ? block.text : ''))
+      .join('\n')
+      .split('\n');
+    expect(lines).toContain('**Site coverage (exome):** Not available');
+    expect(lines).toContain(
+      '**Site coverage (genome):** mean 24.483696410141977 | median Not available | frac ≥1×=0.9958718 5×=0.9945748 10×=0.953767 15×=0.81537473 20×=0.60162896 25×=0.45852277 30×=0.3550389 50×=0.013291121 100×=0',
     );
   });
 });

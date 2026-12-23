@@ -1,19 +1,22 @@
 /**
  * @fileoverview Canvas staging shared by the two row-returning tools
  * (gnomad_list_gene_variants, gnomad_search_clinvar): decide fit-vs-spill on
- * the materialized rows before touching the canvas, so a result that fits
- * inline without a canvas_id never mints a canvas, and a supplied canvas_id
- * always leaves the named table holding exactly this call's rows. With the
- * canvas disabled every row comes back inline, so the caller's own page size
- * is the only bound. Tables are registered with a column schema declared from
- * the row type, never sniffed from a preview sample. previewLength() is the
- * row-JSON character measure the preview and gnomad_dataframe_query's page
- * ceiling share.
+ * the rows before touching the canvas, so a result that fits inline without a
+ * canvas_id never mints a canvas, and a supplied canvas_id always leaves the
+ * named table holding exactly this call's rows. Supports both materialized
+ * arrays (`gnomad_search_clinvar`) and streaming `AsyncIterable<Row>` sources
+ * (`gnomad_list_gene_variants` at offset 0), buffering only up to `previewChars`
+ * before acquiring a canvas and dropping any freshly minted canvas if staging
+ * fails or is cancelled mid-stream. With the canvas disabled every row comes
+ * back inline (bounded by `previewLimit` when set). Tables are registered with
+ * a column schema declared from the row type, never sniffed from a preview
+ * sample. previewLength() is the row-JSON character measure the preview and
+ * gnomad_dataframe_query's page ceiling share.
  * @module mcp-server/tools/canvas-staging
  */
 
 import type { Context } from '@cyanheads/mcp-ts-core';
-import { type ColumnSchema, spillover } from '@cyanheads/mcp-ts-core/canvas';
+import { type ColumnSchema, type DataCanvas, spillover } from '@cyanheads/mcp-ts-core/canvas';
 import { getCanvas } from '@/services/canvas-accessor.js';
 
 /** A row type's declared field names, without its `[key: string]` index signature. */
@@ -65,30 +68,64 @@ export interface StagedRows<Row> {
   total: number;
 }
 
+/** Best-effort cleanup of a freshly minted canvas when staging fails or aborts mid-stream. */
+async function dropNewCanvas(canvas: DataCanvas, canvasId: string, ctx: Context): Promise<void> {
+  if (typeof canvas.drop === 'function') {
+    await canvas.drop(canvasId, ctx).catch(() => {});
+  }
+}
+
 /**
- * Stage `rows` for one call.
+ * Stage `rows` (an array or an `AsyncIterable`) for one call.
  *
- * - Canvas disabled: every row inline; `canvas_id` ignored.
+ * - Canvas disabled: returns rows inline (capped at `previewLimit` when set);
+ *   `canvas_id` ignored.
  * - Rows fit `previewChars` (their summed JSON length, spillover's own
- *   measure) and no `canvasId`: every row inline, no canvas acquired.
- * - Rows exceed the budget: spill to `tableName`, replacing any table of that
- *   name on the supplied canvas; the preview is the longest prefix within it.
+ *   measure) and no `canvasId`: returns rows inline with no canvas acquired.
+ * - Rows exceed the budget: acquire canvas and stream/spill to `tableName`,
+ *   replacing any table of that name on the supplied canvas. When `previewLimit`
+ *   is set (`gnomad_list_gene_variants`), `preview` holds the first
+ *   `previewLimit` rows; otherwise (`gnomad_search_clinvar`) it holds the
+ *   longest prefix within `previewChars`.
  * - `canvasId` supplied and rows fit: write them to `tableName` anyway so the
  *   table never holds a previous call's rows; zero rows drop it instead.
+ * - Mid-stream failure or cancellation during registration: DuckDB rolls back
+ *   its transaction so a reused canvas stays intact, and a freshly minted canvas
+ *   (`instance.isNew`) is dropped so no tenant slot leaks.
  *
  * Both writes use `schema`, so a column's type never depends on which rows
  * happened to land in the preview.
  */
-export async function stageRows<Row extends Record<string, unknown>>(opts: {
+interface StageRowsBase {
   canvasId: string | undefined;
   ctx: Context;
   previewChars: number;
-  rows: Row[];
+  previewLimit?: number;
   schema: ColumnSchema[];
   tableName: string;
-}): Promise<StagedRows<Row>> {
-  const { rows, canvasId, tableName, previewChars, schema, ctx } = opts;
-  const inline = { preview: rows, table_name: '', spilled: false, total: rows.length };
+}
+
+export function stageRows<Row extends Record<string, unknown>>(
+  opts: StageRowsBase & { rows: Row[] | AsyncIterable<Row> },
+): Promise<StagedRows<Row>> {
+  if (Array.isArray(opts.rows)) {
+    return stageArrayRows({ ...opts, rows: opts.rows });
+  }
+  return stageStreamRows({ ...opts, rows: opts.rows });
+}
+
+async function stageArrayRows<Row extends Record<string, unknown>>(
+  opts: StageRowsBase & { rows: Row[] },
+): Promise<StagedRows<Row>> {
+  const { rows, canvasId, tableName, previewChars, previewLimit, schema, ctx } = opts;
+  const previewOf = (source: Row[]) =>
+    previewLimit === undefined ? source : source.slice(0, previewLimit);
+  const inline = {
+    preview: previewOf(rows),
+    table_name: '',
+    spilled: false,
+    total: rows.length,
+  };
   const canvas = getCanvas();
   if (!canvas) return { ...inline, canvas_id: '' };
 
@@ -97,34 +134,171 @@ export async function stageRows<Row extends Record<string, unknown>>(opts: {
 
   // The signal makes a call cancelled before staging fail ahead of minting, so it holds no tenant slot.
   const instance = await canvas.acquire(canvasId, ctx, { signal: ctx.signal });
-  if (!fits) {
-    const result = await spillover<Row>({
-      canvas: instance,
-      source: rows,
-      previewChars,
-      schema,
-      tableName,
-      signal: ctx.signal,
-    });
+  try {
+    if (!fits) {
+      const result = await spillover<Row>({
+        canvas: instance,
+        source: rows,
+        previewChars,
+        schema,
+        tableName,
+        signal: ctx.signal,
+      });
+      return {
+        preview: previewLimit === undefined ? result.previewRows : previewOf(rows),
+        canvas_id: instance.canvasId,
+        table_name: result.spilled ? result.handle.tableName : '',
+        spilled: result.spilled,
+        total: result.spilled ? result.handle.rowCount : rows.length,
+      };
+    }
+    if (rows.length === 0) {
+      ctx.signal.throwIfAborted();
+      await instance.drop(tableName);
+      return { ...inline, canvas_id: instance.canvasId };
+    }
+    const handle = await instance.registerTable(tableName, rows, { schema, signal: ctx.signal });
     return {
-      preview: result.previewRows,
+      ...inline,
       canvas_id: instance.canvasId,
-      table_name: result.spilled ? result.handle.tableName : '',
-      spilled: result.spilled,
-      total: result.spilled ? result.handle.rowCount : rows.length,
+      table_name: handle.tableName,
+      total: handle.rowCount,
     };
+  } catch (err) {
+    if (instance.isNew) await dropNewCanvas(canvas, instance.canvasId, ctx);
+    throw err;
   }
-  if (rows.length === 0) {
-    await instance.drop(tableName);
-    return { ...inline, canvas_id: instance.canvasId };
-  }
-  const handle = await instance.registerTable(tableName, rows, { schema, signal: ctx.signal });
-  return {
-    ...inline,
-    canvas_id: instance.canvasId,
-    table_name: handle.tableName,
-    total: handle.rowCount,
+}
+
+async function stageStreamRows<Row extends Record<string, unknown>>(
+  opts: StageRowsBase & { rows: AsyncIterable<Row> },
+): Promise<StagedRows<Row>> {
+  const { rows, canvasId, tableName, previewChars, previewLimit, schema, ctx } = opts;
+  const canvas = getCanvas();
+  const iter = rows[Symbol.asyncIterator]();
+  let exhausted = false;
+
+  const pull = async (): Promise<IteratorResult<Row>> => {
+    try {
+      const next = await iter.next();
+      if (next.done) exhausted = true;
+      return next;
+    } catch (err) {
+      exhausted = true;
+      throw err;
+    }
   };
+
+  try {
+    if (!canvas) {
+      const preview: Row[] = [];
+      let total = 0;
+      while (true) {
+        ctx.signal.throwIfAborted();
+        const next = await pull();
+        if (next.done) break;
+        total += 1;
+        if (previewLimit === undefined || preview.length < previewLimit) {
+          preview.push(next.value);
+        }
+      }
+      return { preview, canvas_id: '', table_name: '', spilled: false, total };
+    }
+
+    // Phase 1: buffer rows only up to `previewChars` before touching the canvas.
+    const buffered: Row[] = [];
+    let chars = 0;
+    let sentinel: { row: Row } | undefined;
+    while (true) {
+      ctx.signal.throwIfAborted();
+      const next = await pull();
+      if (next.done) break;
+      const row = next.value;
+      const rowChars = JSON.stringify(row).length;
+      if (chars + rowChars > previewChars) {
+        sentinel = { row };
+        break;
+      }
+      buffered.push(row);
+      chars += rowChars;
+    }
+
+    const preview: Row[] = previewLimit === undefined ? buffered : buffered.slice(0, previewLimit);
+    if (!sentinel && !canvasId) {
+      return { preview, canvas_id: '', table_name: '', spilled: false, total: buffered.length };
+    }
+
+    // The signal makes a call cancelled before staging fail ahead of minting, so it holds no tenant slot.
+    const instance = await canvas.acquire(canvasId, ctx, { signal: ctx.signal });
+    try {
+      if (!sentinel) {
+        if (buffered.length === 0) {
+          ctx.signal.throwIfAborted();
+          await instance.drop(tableName);
+          return {
+            preview: [],
+            canvas_id: instance.canvasId,
+            table_name: '',
+            spilled: false,
+            total: 0,
+          };
+        }
+        const handle = await instance.registerTable(tableName, buffered, {
+          schema,
+          signal: ctx.signal,
+        });
+        return {
+          preview,
+          canvas_id: instance.canvasId,
+          table_name: handle.tableName,
+          spilled: false,
+          total: handle.rowCount,
+        };
+      }
+
+      // Phase 2: stream buffered prefix + sentinel + remaining rows directly into the table.
+      const overflowRow = sentinel.row;
+      async function* merged(): AsyncGenerator<Row> {
+        for (const row of buffered) {
+          ctx.signal.throwIfAborted();
+          yield row;
+        }
+        ctx.signal.throwIfAborted();
+        if (previewLimit !== undefined && preview.length < previewLimit) {
+          preview.push(overflowRow);
+        }
+        yield overflowRow;
+        while (true) {
+          ctx.signal.throwIfAborted();
+          const next = await pull();
+          if (next.done) return;
+          if (previewLimit !== undefined && preview.length < previewLimit) {
+            preview.push(next.value);
+          }
+          yield next.value;
+        }
+      }
+
+      const handle = await instance.registerTable(tableName, merged(), {
+        schema,
+        signal: ctx.signal,
+      });
+      return {
+        preview,
+        canvas_id: instance.canvasId,
+        table_name: handle.tableName,
+        spilled: true,
+        total: handle.rowCount,
+      };
+    } catch (err) {
+      if (instance.isNew) await dropNewCanvas(canvas, instance.canvasId, ctx);
+      throw err;
+    }
+  } finally {
+    if (!exhausted) {
+      await iter.return?.().catch(() => {});
+    }
+  }
 }
 
 /**

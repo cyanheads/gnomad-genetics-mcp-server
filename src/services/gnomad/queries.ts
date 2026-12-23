@@ -37,7 +37,12 @@
  * gnomAD's GroupMax filtering allele frequency (`popmax` the value,
  * `popmax_population` its group); this document carries no `fafmax`. On a
  * gnomad_r4 or gnomad_r3 subset gnomAD answers it with the parent release's
- * FAF, which the service never relays.
+ * FAF, which the service never relays. `coverage` holds single-position exome
+ * and genome read-depth metrics (`mean`, `median`, `over_1`–`over_100`,
+ * unrounded floats): `median` is null on `gnomad_r4` and `gnomad_r4_non_ukb`,
+ * unsupported tracks are null (`gnomad_r3` exome, `exac` genome), sites absent
+ * from a track's coverage table arrive as an all-null object, and subsets
+ * return their parent release's coverage over all of the parent's samples.
  */
 const VARIANT_SELECTION = `
 variant_id
@@ -86,7 +91,11 @@ transcript_consequences {
   lof_flags
 }
 lof_curations { gene_id gene_symbol verdict flags project }
-in_silico_predictors { id value }`;
+in_silico_predictors { id value }
+coverage {
+  exome { mean median over_1 over_5 over_10 over_15 over_20 over_25 over_30 over_50 over_100 }
+  genome { mean median over_1 over_5 over_10 over_15 over_20 over_25 over_30 over_50 over_100 }
+}`;
 
 /**
  * Single-variant population record by chrom-pos-ref-alt variantId + joined
