@@ -1,6 +1,6 @@
 # gnomad-genetics-mcp-server - Directory Structure
 
-Generated on: 2026-12-27 15:27:50
+Generated on: 2026-12-27 16:08:16
 
 ```text
 gnomad-genetics-mcp-server/
@@ -30,6 +30,7 @@ gnomad-genetics-mcp-server/
 │   ├── 0.4.x/
 │   ├── 0.5.x/
 │   ├── 0.6.x/
+│   ├── 0.7.x/
 │   └── template.md
 ├── docs/
 │   ├── design.md

@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.7.0](changelog/0.7.x/0.7.0.md) — 2026-12-27 · ⚠️ Breaking
+
+Two new tools cover structural and mitochondrial variants. Nuclear lookups add gene warnings and ClinVar dates, and dataframe queries restrict plan serialization and histogram sources.
+
 ## [0.6.2](changelog/0.6.x/0.6.2.md) — 2026-12-23
 
 Site-level read-depth coverage on gnomad_get_variant and gnomad://variant, streamed gnomad_list_gene_variants queries, 45 s default request timeout, per-release region_too_large spans, and opt-in usage reports.
