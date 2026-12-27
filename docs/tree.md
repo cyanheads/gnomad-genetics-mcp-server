@@ -1,6 +1,6 @@
 # gnomad-genetics-mcp-server - Directory Structure
 
-Generated on: 2026-12-23 20:15:20
+Generated on: 2026-12-27 15:27:50
 
 ```text
 gnomad-genetics-mcp-server/
@@ -138,7 +138,6 @@ gnomad-genetics-mcp-server/
 │   ├── lint-mcp.ts
 │   ├── lint-packaging.ts
 │   ├── list-skills.ts
-│   ├── prune-musl-packages.ts
 │   ├── release-github.ts
 │   └── tree.ts
 ├── skills/
@@ -163,23 +162,37 @@ gnomad-genetics-mcp-server/
 │   │       │   ├── gnomad-dataframe-query.tool.ts
 │   │       │   ├── gnomad-get-coverage.tool.ts
 │   │       │   ├── gnomad-get-gene-constraint.tool.ts
+│   │       │   ├── gnomad-get-mitochondrial-variants.tool.ts
 │   │       │   ├── gnomad-get-variant-cooccurrence.tool.ts
 │   │       │   ├── gnomad-get-variant.tool.ts
 │   │       │   ├── gnomad-list-gene-variants.tool.ts
+│   │       │   ├── gnomad-list-structural-variants.tool.ts
 │   │       │   └── gnomad-search-clinvar.tool.ts
 │   │       ├── canvas-staging.ts
 │   │       ├── count-limit.ts
-│   │       └── shared-schemas.ts
+│   │       ├── shared-schemas.ts
+│   │       ├── table-write.ts
+│   │       ├── variant-batch.ts
+│   │       ├── variant-clinvar.ts
+│   │       └── variant-page.ts
 │   ├── services/
 │   │   ├── clinvar/
 │   │   │   ├── clinvar-service.ts
 │   │   │   └── types.ts
 │   │   ├── gnomad/
+│   │   │   ├── absent-variants.ts
+│   │   │   ├── gene-annotations.ts
 │   │   │   ├── gnomad-service.ts
 │   │   │   ├── identifier-normalization.ts
+│   │   │   ├── list-clinvar.ts
+│   │   │   ├── mitochondrial-unsupported.ts
+│   │   │   ├── mitochondrial-variants.ts
 │   │   │   ├── queries.ts
+│   │   │   ├── regional-constraint.ts
+│   │   │   ├── structural-variants.ts
 │   │   │   ├── types.ts
-│   │   │   └── variant-list-stream.ts
+│   │   │   ├── variant-list-stream.ts
+│   │   │   └── variant-populations.ts
 │   │   ├── canvas-accessor.ts
 │   │   ├── upstream-deadline.ts
 │   │   ├── upstream-error.ts
@@ -229,15 +242,19 @@ gnomad-genetics-mcp-server/
 │   │   ├── minimal-variant.ts
 │   │   └── worker-resource-read.ts
 │   ├── integration/
+│   │   ├── absent-variants.integration.test.ts
 │   │   ├── canvas-staging.integration.test.ts
 │   │   ├── chromosome-scope.integration.test.ts
 │   │   ├── clinvar-boundary.integration.test.ts
+│   │   ├── concurrent-staging.integration.test.ts
 │   │   ├── coverage-availability.integration.test.ts
 │   │   ├── dataframe-tools.integration.test.ts
 │   │   ├── error-contracts.integration.test.ts
+│   │   ├── gene-annotations.integration.test.ts
 │   │   ├── gnomad-boundary.integration.test.ts
 │   │   ├── known-issues.integration.test.ts
 │   │   ├── startup-config.integration.test.ts
+│   │   ├── structural-mitochondrial-variants.integration.test.ts
 │   │   ├── unresolved-correctness.integration.test.ts
 │   │   └── upstream-errors.integration.test.ts
 │   ├── prompts/
@@ -259,6 +276,7 @@ gnomad-genetics-mcp-server/
 │   ├── smoke/
 │   │   └── tool-surface.smoke.test.ts
 │   ├── tools/
+│   │   ├── blank-optionals.test.ts
 │   │   ├── count-limit.test.ts
 │   │   ├── definition-config.test.ts
 │   │   ├── definition-statements.test.ts
@@ -272,7 +290,8 @@ gnomad-genetics-mcp-server/
 │   │   ├── gnomad-get-variant.test.ts
 │   │   ├── gnomad-list-gene-variants.test.ts
 │   │   ├── gnomad-search-clinvar.test.ts
-│   │   └── markdown-output.test.ts
+│   │   ├── markdown-output.test.ts
+│   │   └── variant-detail.test.ts
 │   └── index.test.ts
 ├── .dockerignore
 ├── .env.example
