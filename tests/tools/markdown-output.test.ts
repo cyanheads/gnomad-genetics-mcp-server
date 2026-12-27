@@ -16,6 +16,7 @@ describe('Markdown output preserves upstream values', () => {
   it('escapes coverage targets while preserving numeric precision and unknowns', async () => {
     const output = {
       target: 'A*p* [x](https://example.com) <b>',
+      gene_flags: null,
       target_kind: 'gene' as const,
       dataset: 'gnomad_r4',
       coverage_dataset: 'gnomad_r4',
@@ -51,8 +52,8 @@ describe('Markdown output preserves upstream values', () => {
     const text = result.content.map((block) => ('text' in block ? block.text : '')).join('\n');
     expect(text).toContain('**Coverage — gene:** A\\*p\\* \\[x\\](https://example.com) \\<b>');
     expect(text).toContain('**Buckets:** 3 × 15 bp');
-    expect(text).toContain('**Mean depth:** 12.3 | **Median depth:** Not available');
-    expect(text).toContain('1×=98.8% 5×=Not available');
+    expect(text).toContain('**Mean depth:** 12.3456 | **Median depth:** Not available');
+    expect(text).toContain('1×=0.98765 5×=Not available');
   });
 
   it('escapes Markdown inside arbitrary SQL columns and rows without changing the data', async () => {
@@ -81,6 +82,7 @@ describe('Markdown output preserves upstream values', () => {
   it('escapes the echoed list target while structured output keeps it as given', async () => {
     const output = {
       target: 'PCSK9*[x](https://example.com)',
+      gene_flags: [],
       target_kind: 'gene' as const,
       filters: {
         consequence_class: 'lof' as const,
@@ -143,6 +145,7 @@ describe('Markdown output preserves upstream values', () => {
     };
     const output = {
       target: 'CDKN2A',
+      gene_flags: [],
       target_kind: 'gene' as const,
       filters: {
         consequence_class: null,
@@ -179,7 +182,12 @@ describe('Markdown output preserves upstream values', () => {
   it('escapes the echoed ClinVar gene and significance while structured output keeps them as given', async () => {
     const output = {
       gene: 'PCSK9*',
-      filters: { clinical_significance: 'risk *factor*', min_review_stars: 2 },
+      filters: {
+        clinical_significance: 'risk *factor*',
+        min_review_stars: 2,
+        last_evaluated_from: null,
+        last_evaluated_to: null,
+      },
       preview: [],
       canvas_id: '',
       table_name: '',
@@ -208,9 +216,17 @@ describe('Markdown output preserves upstream values', () => {
       dataset: 'gnomad_r4',
       reference_genome: 'GRCh38',
       failed: [],
+      deferred: [],
       found: [
         {
           variant_id: 'X-38403555-G-A',
+          gene_id: null,
+          gene_flags: null,
+          sex_counts: null,
+          joint_filters: null,
+          frequency_comparison: null,
+          multi_nucleotide_variants: null,
+          other_build_ids: [],
           rsids: [],
           reference_genome: 'GRCh38',
           dataset: 'gnomad_r4',

@@ -10,15 +10,18 @@
  */
 
 import { resource, z } from '@cyanheads/mcp-ts-core';
-import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { internalError, JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { GNOMAD_DATASETS } from '@/config/server-config.js';
+import { absentVariants, depthRecovery } from '@/services/gnomad/absent-variants.js';
+import { lookupGeneFlags } from '@/services/gnomad/gene-annotations.js';
 import { getGnomadService } from '@/services/gnomad/gnomad-service.js';
 import type { Dataset } from '@/services/gnomad/types.js';
+import { UPSTREAM_CALL_BUDGET_MS } from '@/services/upstream-deadline.js';
 import { DATASET_CHOICES, normalizeVariantIdentifier } from '../../tools/shared-schemas.js';
 
 export const variantResource = resource('gnomad://variant/{dataset}/{variantId}', {
   description:
-    "Population record for one gnomAD variant — AC/AN/AF overall and per ancestry, the filtering allele frequency (faf95), counts, flags, site-level exome and genome read-depth coverage, consequence with its HGVS and LOFTEE call, LoF curations, in-silico predictors, and joined ClinVar significance. Mirrors gnomad_get_variant. The dataset segment (e.g. gnomad_r4, or a subset such as gnomad_r4_non_ukb) makes the URI self-describing. On a gnomad_r4 or gnomad_r3 subset, faf95 and each callset's faf95 are null: gnomAD's record there carries the parent release's FAF, not the subset's, and a resource carries no notice to say so — read the parent's segment for its faf95. In coverage, a null track is unsupported or unmeasured (unknown callability, not zero depth), median_depth is null on gnomad_r4 and gnomad_r4_non_ukb (use gnomad_get_coverage for a median there), and subset datasets return their parent release's coverage over all of the parent's samples.\nData source: gnomAD (Broad Institute) — https://gnomad.broadinstitute.org/",
+    "Population record for one gnomAD variant — AC/AN/AF overall and per ancestry, the filtering allele frequency (faf95), counts, flags, site-level exome and genome read-depth coverage, consequence with its HGVS and LOFTEE call, LoF curations, in-silico predictors, and joined ClinVar significance. Mirrors gnomad_get_variant, including gene flags, joint warnings, sex counts, multi-nucleotide records, ClinVar dates and other_build_ids. Retry variant_not_normalized with a candidate. Resolve rsid_not_found externally. Coordinate misses can include depth in error.data.coverage. The dataset segment (e.g. gnomad_r4, or a subset such as gnomad_r4_non_ukb) makes the URI self-describing. On a gnomad_r4 or gnomad_r3 subset, faf95 and each callset's faf95 are null: gnomAD's record there carries the parent release's FAF, not the subset's, and a resource carries no notice to say so — read the parent's segment for its faf95. In coverage, a null track is unsupported or unmeasured (unknown callability, not zero depth), median_depth is null on gnomad_r4 and gnomad_r4_non_ukb (use gnomad_get_coverage for a median there), and subset datasets return their parent release's coverage over all of the parent's samples.\nData source: gnomAD (Broad Institute) — https://gnomad.broadinstitute.org/",
   name: 'gnomAD variant record',
   mimeType: 'application/json',
   params: z.object({
@@ -26,7 +29,7 @@ export const variantResource = resource('gnomad://variant/{dataset}/{variantId}'
     variantId: z
       .string()
       .describe(
-        'Variant ID — chrom-pos-ref-alt (e.g. 1-55051215-G-GA) on chromosome 1–22, X, or Y, or an rsID (rs11591147). Mitochondrial IDs are not served.',
+        'Variant ID — chrom-pos-ref-alt (e.g. 1-55051215-G-GA) on chromosome 1–22, X, or Y, or an rsID (rs11591147). Use gnomad_get_mitochondrial_variants for mitochondrial IDs.',
       ),
   }),
   errors: [
@@ -42,22 +45,35 @@ export const variantResource = resource('gnomad://variant/{dataset}/{variantId}'
       code: JsonRpcErrorCode.ValidationError,
       when: 'The variant ID names the mitochondrial chromosome (M, MT, or chrM).',
       recovery:
-        'Mitochondrial variants are outside this server; look them up in the gnomAD browser at https://gnomad.broadinstitute.org/. IDs on chromosomes 1–22, X, and Y are served.',
+        'Use gnomad_get_mitochondrial_variants for mitochondrial variants. This lookup serves chromosomes 1–22, X, and Y.',
       thrownBy: 'service',
+    },
+    {
+      reason: 'rsid_not_found',
+      code: JsonRpcErrorCode.NotFound,
+      when: 'No variant matched this rsID in the selected dataset.',
+      recovery:
+        'A missing rsID does not establish absence. dbSNP may have merged it or added it after this release. Resolve the rsID with dbSNP or Ensembl and retry with a chrom-pos-ref-alt ID on the dataset’s build.',
+    },
+    {
+      reason: 'variant_not_normalized',
+      code: JsonRpcErrorCode.NotFound,
+      when: 'A regional record matches the allele under a different spelling.',
+      recovery: 'gnomAD stores this allele under an ID in candidates. Retry with that ID.',
     },
     {
       reason: 'variant_not_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'The variant is absent from the requested dataset with no liftover candidate from the other build: rsIDs are never lifted, and a liftover lookup that fails or runs out of time leaves this reason.',
+      when: 'No exact coordinate hit or verified candidate. An optional lookup may have failed or run out of time.',
       recovery:
-        "A coordinate ID carries no build, so confirm it is on the dataset's reference build, then run gnomad_get_coverage to check the position is callable before concluding true absence.",
+        "A coordinate ID carries no build, so confirm it is on the dataset's reference build, check the allele spelling, then run gnomad_get_coverage at the position before interpreting a missing record.",
     },
     {
       reason: 'variant_not_found_other_build',
       code: JsonRpcErrorCode.NotFound,
       when: "The coordinate ID is absent from the requested dataset and, read as an ID on the other reference build, lifts over to the IDs in candidates on the dataset's build.",
       recovery:
-        'This ID is absent from the dataset, and the same string also resolves on the other reference build. If the ID was written for that build, read the resource again with a candidate as the variantId. If it was not, treat it as absent and run gnomad_get_coverage to check the position is callable.',
+        'This ID is absent from the dataset, and the same string also resolves on the other reference build. If the ID was written for that build, read the resource again with a candidate as the variantId. Otherwise verify the allele spelling and run gnomad_get_coverage at the submitted position before interpreting the miss.',
     },
     {
       reason: 'ambiguous_rsid',
@@ -126,21 +142,35 @@ export const variantResource = resource('gnomad://variant/{dataset}/{variantId}'
     // One start for the lookup and its liftover hint, so both share the read's deadline.
     const startedAt = Date.now();
     const record = await svc.getVariant(normalized.canonical, dsCtx, ctx, { startedAt });
-    if (record) return record;
-    const lifted = await svc.liftoverCandidates([normalized.canonical], dsCtx, ctx, {
-      startedAt,
-    });
-    const candidates = lifted.get(normalized.canonical);
-    if (candidates) {
-      throw ctx.fail(
-        'variant_not_found_other_build',
-        `Variant "${params.variantId}" not found in ${params.dataset}. Read as an ID on the other reference build, the same string lifts over to the ${dsCtx.reference_genome} ${candidates.length === 1 ? 'ID' : 'IDs'} in candidates.`,
-        { candidates },
-      );
+    if (record) {
+      const flags = record.gene_id
+        ? await lookupGeneFlags(
+            svc,
+            [record.gene_id],
+            dsCtx.reference_genome,
+            ctx,
+            startedAt + UPSTREAM_CALL_BUDGET_MS,
+          )
+        : undefined;
+      return {
+        ...record,
+        gene_flags: record.gene_id ? (flags?.get(record.gene_id) ?? null) : null,
+      };
     }
-    throw ctx.fail(
-      'variant_not_found',
-      `Variant "${params.variantId}" not found in ${params.dataset}.`,
-    );
+    const details = await absentVariants(svc, [normalized.canonical], dsCtx, ctx, startedAt);
+    const miss = details.get(normalized.canonical);
+    if (!miss) throw internalError('Missing outcome for an absent variant.');
+    const { reason, candidates, coverage } = miss;
+    const message = `Variant "${params.variantId}" not found in ${params.dataset}.`;
+    const hint =
+      reason === 'variant_not_normalized'
+        ? ' The same allele has a different stored ID.'
+        : reason === 'variant_not_found_other_build'
+          ? ` Read as an ID on the other reference build, the same string lifts over to the ${dsCtx.reference_genome} ${candidates?.length === 1 ? 'ID' : 'IDs'} in candidates.`
+          : '';
+    throw ctx.fail(reason, message + hint, {
+      ...(candidates ? { candidates } : {}),
+      ...(coverage ? { coverage, recovery: { hint: depthRecovery(reason) } } : {}),
+    });
   },
 });

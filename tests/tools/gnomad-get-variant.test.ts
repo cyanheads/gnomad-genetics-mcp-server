@@ -62,8 +62,9 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-function record(variantId: string): VariantRecord {
+function record(variantId: string): VariantRecord & { gene_flags: null } {
   return {
+    gene_flags: null,
     variant_id: variantId,
     rsids: ['rs1'],
     reference_genome: 'GRCh38',
@@ -86,8 +87,15 @@ function record(variantId: string): VariantRecord {
       },
     ],
     joint_populations: [],
+    sex_counts: null,
+    joint_filters: null,
+    frequency_comparison: null,
+    multi_nucleotide_variants: null,
+    other_build_ids: [],
+    gene_id: null,
     callsets: {
       exome: {
+        sex_counts: null,
         ac: 10,
         an: 1000,
         af: 0.01,
@@ -132,6 +140,7 @@ describe('gnomad_get_variant handler', () => {
         });
       }),
       liftoverCandidates: vi.fn(async () => new Map<string, string[]>()),
+      graphql: async () => ({ region: null }),
     };
     vi.spyOn(serviceModule, 'getGnomadService').mockReturnValue(fake as never);
 
@@ -251,6 +260,7 @@ describe('gnomad_get_variant handler', () => {
         return record(id);
       }),
       liftoverCandidates: vi.fn(async () => new Map<string, string[]>()),
+      graphql: async () => ({ region: null }),
     };
     vi.spyOn(serviceModule, 'getGnomadService').mockReturnValue(fake as never);
 
@@ -289,7 +299,7 @@ describe('gnomad_get_variant handler', () => {
   });
 
   it('renders plain predictor scores and missing ones as n/a in format()', async () => {
-    const withPredictors: VariantRecord = {
+    const withPredictors = {
       ...record('1-100-A-T'),
       in_silico: [
         { id: 'phylop', value: -3.87, annotation: null },
@@ -300,6 +310,7 @@ describe('gnomad_get_variant handler', () => {
       gnomadGetVariant.format?.({
         found: [withPredictors],
         failed: [],
+        deferred: [],
         dataset: 'gnomad_r4',
         reference_genome: 'GRCh38',
       }) ?? [],
@@ -326,6 +337,7 @@ describe('gnomad_get_variant handler', () => {
         return null;
       }),
       liftoverCandidates: vi.fn(async () => new Map<string, string[]>()),
+      graphql: async () => ({ region: null }),
     };
     vi.spyOn(serviceModule, 'getGnomadService').mockReturnValue(fake as never);
 
@@ -395,6 +407,12 @@ describe('gnomad_get_variant handler', () => {
 
   it('preserves a sparse record (null af, no clinvar, no in-silico) without inventing data', async () => {
     const sparse: VariantRecord = {
+      sex_counts: null,
+      joint_filters: null,
+      frequency_comparison: null,
+      multi_nucleotide_variants: null,
+      other_build_ids: null,
+      gene_id: null,
       variant_id: '7-100-A-T',
       rsids: [],
       reference_genome: 'GRCh38',
@@ -452,12 +470,27 @@ describe('gnomad_get_variant handler', () => {
     expect(text).not.toContain('**LoF curations:**');
   });
 
-  it('accepts a full batch of 25 IDs but rejects 26 at parse time', () => {
-    const ids25 = Array.from({ length: 25 }, (_, i) => `1-${100 + i}-A-T`);
-    expect(() => gnomadGetVariant.input.parse({ variants: ids25 })).not.toThrow();
-
-    const ids26 = Array.from({ length: 26 }, (_, i) => `1-${100 + i}-A-T`);
-    expect(() => gnomadGetVariant.input.parse({ variants: ids26 })).toThrow();
+  it('accepts a panel and defers unselected occurrences while replaying aliases', async () => {
+    const ids = Array.from({ length: 500 }, (_, i) => `1-${100 + i}-A-T`);
+    expect(gnomadGetVariant.input.safeParse({ variants: ids }).success).toBe(true);
+    expect(gnomadGetVariant.input.safeParse({ variants: [...ids, 'rs1'] }).success).toBe(false);
+    const getVariant = vi
+      .spyOn(realService, 'getVariant')
+      .mockImplementation(async (id) => record(id));
+    vi.spyOn(serviceModule, 'getGnomadService').mockReturnValue(realService);
+    const result = await runToolContract(gnomadGetVariant, {
+      variants: ['bad', ...ids.slice(0, 26), 'chr1-101-a-t', 'chr1-125-a-t'],
+    });
+    expect(getVariant).toHaveBeenCalledTimes(25);
+    expect(result.structuredContent).toMatchObject({
+      failed: [{ variant: 'bad' }],
+      deferred: ['1-125-A-T', 'chr1-125-a-t'],
+      notice: expect.stringContaining('Deferred 2'),
+    });
+    expect(
+      gnomadGetVariant.output.parse(result.structuredContent).found.map((v) => v.variant_id),
+    ).toEqual([...ids.slice(0, 25), '1-101-A-T']);
+    expect(textOf(result.content)).toContain('### Deferred\n- 1-125-A-T\n- chr1-125-a-t');
   });
 
   it('rejects an empty variants array at parse time', () => {
@@ -494,6 +527,7 @@ describe('gnomad_get_variant handler', () => {
       resolveDatasetContext: realService.resolveDatasetContext.bind(realService),
       getVariant,
       liftoverCandidates,
+      graphql: async () => ({ region: null }),
     };
     vi.spyOn(serviceModule, 'getGnomadService').mockReturnValue(fake as never);
 
@@ -507,7 +541,7 @@ describe('gnomad_get_variant handler', () => {
 
     expect(liftoverCandidates).toHaveBeenCalledOnce();
     expect(liftoverCandidates).toHaveBeenCalledWith(
-      ['1-55039974-G-T', 'rs999', '1-55039975-A-C'],
+      ['1-55039974-G-T', '1-55039975-A-C'],
       { dataset: 'gnomad_r2_1', parent: 'gnomad_r2_1', reference_genome: 'GRCh37' },
       expect.anything(),
       { startedAt: getVariant.mock.calls[0]?.[3]?.startedAt },
@@ -525,8 +559,8 @@ describe('gnomad_get_variant handler', () => {
       {
         variant: 'rs999',
         error: 'Not found in gnomad_r2_1.',
-        reason: 'variant_not_found',
-        recovery: declared('variant_not_found'),
+        reason: 'rsid_not_found',
+        recovery: declared('rsid_not_found'),
       },
       {
         variant: '1-55039975-A-C',
@@ -589,16 +623,37 @@ const PCSK9_LIFTOVER = {
 const FAILURE_CASES: FailureCase[] = [
   { reason: 'invalid_variant_id', id: 'not-a-variant', fetches: 0 },
   {
+    reason: 'rsid_not_found',
+    id: 'rs999',
+    fetches: 1,
+    respond: async () => Response.json(VARIANT_NOT_FOUND),
+  },
+  {
+    reason: 'variant_not_normalized',
+    id: '7-117559591-TCTT-T',
+    fetches: 3,
+    candidates: ['7-117559590-ATCT-A'],
+    respond: async ({ query }) => {
+      if (query.includes('GnomadAbsent'))
+        return Response.json({
+          data: { region: null, nearby: { variants: [{ variant_id: '7-117559590-ATCT-A' }] } },
+        });
+      return Response.json(
+        query.includes('GnomadLiftover') ? { data: { l0: [] } } : VARIANT_NOT_FOUND,
+      );
+    },
+  },
+  {
     reason: 'variant_not_found',
     id: '1-1-A-T',
-    fetches: 2,
+    fetches: 3,
     respond: async ({ query }) =>
       Response.json(query.includes('GnomadLiftover') ? { data: { l0: [] } } : VARIANT_NOT_FOUND),
   },
   {
     reason: 'variant_not_found_other_build',
     id: '1-55505647-G-T',
-    fetches: 2,
+    fetches: 3,
     candidates: ['1-55039974-G-T'],
     respond: async ({ query }) =>
       Response.json(
@@ -676,7 +731,10 @@ describe('gnomad_get_variant failed[] reasons and recovery hints', () => {
       vi.useFakeTimers();
       const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
         if (!respond) throw new Error(`Unexpected fetch for ${id}`);
-        return respond(JSON.parse(String(init?.body)) as GraphqlRequest, init);
+        const request = JSON.parse(String(init?.body)) as GraphqlRequest;
+        if (request.query.includes('GnomadAbsent') && reason !== 'variant_not_normalized')
+          return Response.json({ data: { region: null } });
+        return respond(request, init);
       });
       initGnomadService({} as never, {} as never);
 
@@ -715,6 +773,7 @@ describe('gnomad_get_variant failed[] reasons and recovery hints', () => {
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
       const { query, variables } = JSON.parse(String(init?.body)) as GraphqlRequest;
       if (query.includes('GnomadLiftover')) return Response.json({ data: { l0: [] } });
+      if (query.includes('GnomadAbsent')) return Response.json({ data: { region: null } });
       if (query.includes('GnomadVariantByRsid')) {
         return Response.json({
           errors: [{ message: 'Variant not found' }],
@@ -752,7 +811,7 @@ describe('gnomad_get_variant failed[] reasons and recovery hints', () => {
     expect(out.failed.map((item) => [item.variant, item.reason])).toEqual([
       ['1-1-A-T', 'variant_not_found'],
       ['bad', 'invalid_variant_id'],
-      ['rs999999999999', 'variant_not_found'],
+      ['rs999999999999', 'rsid_not_found'],
       ['1-2-A-T', 'graphql_error'],
     ]);
     for (const item of out.failed) expect(item.recovery).toBe(declared(item.reason));
@@ -769,6 +828,8 @@ describe('gnomad_get_variant failed[] reasons and recovery hints', () => {
     for (const entry of gnomadGetVariant.errors ?? []) {
       const ownRejection =
         entry.reason === 'invalid_variant_id' ||
+        entry.reason === 'rsid_not_found' ||
+        entry.reason === 'variant_not_normalized' ||
         entry.reason === 'variant_not_found' ||
         entry.reason === 'variant_not_found_other_build';
       const thrownBy = 'thrownBy' in entry ? entry.thrownBy : undefined;
@@ -815,6 +876,7 @@ describe('gnomad_get_variant ClinVar side lookups in a batch', () => {
             data: {
               variant: minimalVariant(id),
               clinvar_variant: id === '1-100-A-T' ? clinvarEntry : null,
+              liftover: [],
             },
           });
         case 'GnomadVariantOnly':
@@ -847,7 +909,7 @@ describe('gnomad_get_variant ClinVar side lookups in a batch', () => {
       notice?: string;
     };
     expect(out.found.map((v) => [v.variant_id, v.clinvar, v.clinvar_unavailable])).toEqual([
-      ['1-100-A-T', clinvarEntry, false],
+      ['1-100-A-T', { ...clinvarEntry, last_evaluated: null, release_date: null }, false],
       ['1-200-A-T', null, true],
       ['3-300-A-T', null, true],
       ['1-500-A-T', null, false],
@@ -856,7 +918,7 @@ describe('gnomad_get_variant ClinVar side lookups in a batch', () => {
       ['1-400-A-T', 'variant_not_found'],
     ]);
     expect(out.notice).toBe(
-      'ClinVar annotation was unavailable for: 1-200-A-T, 3-300-A-T. Population data is complete.',
+      'ClinVar annotation was unavailable for: 1-200-A-T, 3-300-A-T. Population data is complete. 1-200-A-T: liftover unavailable. 3-300-A-T: liftover unavailable.',
     );
     const text = textOf(result?.content ?? []);
     const section = (id: string) =>
@@ -905,6 +967,7 @@ describe('gnomad_get_variant liftover hint for an absent coordinate ID', () => {
       const request = JSON.parse(String(init?.body)) as GraphqlRequest;
       requests.push(request);
       const operation = operationOf(request.query);
+      if (operation === 'GnomadAbsent') return Response.json({ data: { region: null } });
       if (operation === 'GnomadLiftover') {
         if (liftover) return liftover(request, init);
         const side = request.query.includes('source_variant_id:') ? 'source' : 'liftover';
@@ -1018,7 +1081,7 @@ describe('gnomad_get_variant liftover hint for an absent coordinate ID', () => {
       const result = await runToolContract(gnomadGetVariant, { variants: [id], dataset });
 
       const recovery =
-        "A coordinate ID carries no build, so confirm it is on the dataset's reference build, then run gnomad_get_coverage to check the position is callable before concluding true absence.";
+        "A coordinate ID carries no build, so confirm it is on the dataset's reference build, check the allele spelling, then run gnomad_get_coverage at the position before interpreting a missing record.";
       expect((result.structuredContent as { failed: unknown[] }).failed).toEqual([
         { variant: id, error: `Not found in ${dataset}.`, reason: 'variant_not_found', recovery },
       ]);
@@ -1047,7 +1110,7 @@ describe('gnomad_get_variant liftover hint for an absent coordinate ID', () => {
     expect(out.found.map((record) => record.variant_id)).toEqual(['2-100-C-G']);
     expect(out.failed.map((item) => [item.variant, item.reason, item.candidates])).toEqual([
       ['1-55505647-G-T', 'variant_not_found_other_build', ['1-55039974-G-T']],
-      ['rs999999999999', 'variant_not_found', undefined],
+      ['rs999999999999', 'rsid_not_found', undefined],
       ['1-55505648-A-C', 'variant_not_found', undefined],
       ['11-2181023-T-C', 'variant_not_found_other_build', ['11-2159793-T-C']],
     ]);
@@ -1220,6 +1283,7 @@ describe('gnomad_get_variant in-silico annotations', () => {
           },
         ],
         failed: [],
+        deferred: [],
         dataset: 'gnomad_r3',
         reference_genome: 'GRCh38',
       }) ?? [],
@@ -1406,6 +1470,7 @@ describe('gnomad_get_variant joint frequencies (#53)', () => {
       gnomadGetVariant.format?.({
         found: [record('1-100-A-T')],
         failed: [],
+        deferred: [],
         dataset: 'gnomad_r3',
         reference_genome: 'GRCh38',
       }) ?? [],
@@ -1567,6 +1632,11 @@ describe('gnomad_get_variant QC status (#54)', () => {
       'source',
       'flags',
       'qc_status',
+      'sex_counts',
+      'joint_filters',
+      'frequency_comparison',
+      'multi_nucleotide_variants',
+      'other_build_ids',
       // https://github.com/cyanheads/gnomad-genetics-mcp-server/issues/88
       'coverage',
       'consequence',
@@ -1578,16 +1648,18 @@ describe('gnomad_get_variant QC status (#54)', () => {
       'lof_filter',
       'lof_flags',
       'primary_transcript',
+      'gene_id',
       'gene_symbol',
       'lof_curations',
       'in_silico',
       'clinvar',
       'clinvar_unavailable',
+      'gene_flags',
     ]);
   });
 
   it('renders a callset with no filter list as not reported', () => {
-    const unproven: VariantRecord = {
+    const unproven: VariantRecord & { gene_flags: null } = {
       ...record('1-100-A-T'),
       callsets: {
         exome: {
@@ -1597,6 +1669,7 @@ describe('gnomad_get_variant QC status (#54)', () => {
           homozygote_count: 0,
           hemizygote_count: null,
           filters: null,
+          sex_counts: null,
           faf95: null,
         },
         genome: null,
@@ -1608,6 +1681,7 @@ describe('gnomad_get_variant QC status (#54)', () => {
       gnomadGetVariant.format?.({
         found: [unproven],
         failed: [],
+        deferred: [],
         dataset: 'gnomad_r4',
         reference_genome: 'GRCh38',
       }) ?? [],
@@ -1695,6 +1769,7 @@ describe('gnomad_get_variant primary transcript (#57)', () => {
           },
         ],
         failed: [],
+        deferred: [],
         dataset: 'gnomad_r4',
         reference_genome: 'GRCh38',
       }) ?? [],
@@ -1789,7 +1864,11 @@ describe('gnomad_get_variant identifier normalization (#62)', () => {
     const result = await runToolContract(gnomadGetVariant, { variants: ['RS505151'] });
 
     expect(result.isError).toBeFalsy();
-    expect(requests[0]?.variables).toEqual({ rsid: 'rs505151', dataset: 'gnomad_r4' });
+    expect(requests[0]?.variables).toEqual({
+      rsid: 'rs505151',
+      dataset: 'gnomad_r4',
+      subpopulations: false,
+    });
   });
 
   it.each([
@@ -1872,7 +1951,11 @@ describe('gnomad_get_variant identifier normalization (#62)', () => {
 
       await runToolContract(gnomadGetVariant, { variants: ['RS505151'] });
 
-      expect(requests[0]?.variables).toEqual({ rsid: 'RS505151', dataset: 'gnomad_r4' });
+      expect(requests[0]?.variables).toEqual({
+        rsid: 'RS505151',
+        dataset: 'gnomad_r4',
+        subpopulations: false,
+      });
     });
   });
 });
@@ -1894,6 +1977,9 @@ describe('gnomad_get_variant on a subset dataset (#68)', () => {
       requests.push(request);
       const { variables } = request;
       const operation = operationOf(request.query);
+      if (operation === 'GnomadAbsent') return Response.json({ data: { region: null } });
+      if (operation === 'GnomadGeneFlags')
+        return Response.json({ data: { g0: { gene_id: variables.g0, flags: [] } } });
       if (operation === 'GnomadClinvar') return Response.json({ data: { clinvar_variant: null } });
       const key = `${operation}:${String(variables.dataset ?? variables.referenceGenome)}:${String(variables.variantId ?? variables.rsid ?? variables.v0)}`;
       const fixture = replies[key] && SUBSET_REPLIES[replies[key]];
@@ -1916,7 +2002,13 @@ describe('gnomad_get_variant on a subset dataset (#68)', () => {
 
     expect(result.isError).toBeFalsy();
     expect(requests.map((request) => request.variables)).toEqual([
-      { variantId: '1-55039974-G-T', dataset: 'gnomad_r4_non_ukb', referenceGenome: 'GRCh38' },
+      {
+        variantId: '1-55039974-G-T',
+        dataset: 'gnomad_r4_non_ukb',
+        referenceGenome: 'GRCh38',
+        subpopulations: false,
+      },
+      { g0: 'ENSG00000169174', referenceGenome: 'GRCh38' },
     ]);
     const out = gnomadGetVariant.output.parse(result.structuredContent);
     expect(out).toMatchObject({
@@ -1957,7 +2049,17 @@ describe('gnomad_get_variant on a subset dataset (#68)', () => {
         },
       ],
     });
-    expect(requests).toHaveLength(2);
+    expect(requests).toHaveLength(3);
+    expect(requests.find((r) => r.query.includes('GnomadAbsent'))?.variables).toEqual({
+      chrom: '1',
+      pos: 55039846,
+      start: 55039646,
+      stop: 55039846,
+      dataset: 'gnomad_r4',
+      variantDataset: 'gnomad_r4_non_ukb',
+      referenceGenome: 'GRCh38',
+      lookForAlleles: false,
+    });
   });
 
   it('resolves rs505151 on gnomad_r2_1_non_cancer to its GRCh37 variant', async () => {
@@ -1971,7 +2073,11 @@ describe('gnomad_get_variant on a subset dataset (#68)', () => {
     });
 
     expect(result.isError).toBeFalsy();
-    expect(requests[0]?.variables).toEqual({ rsid: 'rs505151', dataset: 'gnomad_r2_1_non_cancer' });
+    expect(requests[0]?.variables).toEqual({
+      rsid: 'rs505151',
+      dataset: 'gnomad_r2_1_non_cancer',
+      subpopulations: false,
+    });
     expect(result.structuredContent).toMatchObject({
       dataset: 'gnomad_r2_1_non_cancer',
       reference_genome: 'GRCh37',
@@ -2055,6 +2161,7 @@ describe('gnomad_get_variant filtering allele frequency (#64)', () => {
                 homozygote_count: 0,
                 hemizygote_count: null,
                 filters: [],
+                sex_counts: null,
                 faf95: { value: 0.002, group: null },
               },
               genome: null,
@@ -2062,6 +2169,7 @@ describe('gnomad_get_variant filtering allele frequency (#64)', () => {
           },
         ],
         failed: [],
+        deferred: [],
         dataset: 'gnomad_r2_1',
         reference_genome: 'GRCh37',
       }) ?? [],
@@ -2090,7 +2198,7 @@ describe('gnomad_get_variant filtering allele frequency (#64)', () => {
       clinvar_unavailable: true,
       callsets: { exome: { ac: 7794, faf95: null }, genome: { ac: 1866, faf95: null } },
     });
-    const notice = `${subsetNotice('gnomad_r4_non_ukb', 'gnomad_r4', true)} ClinVar annotation was unavailable for: 1-55039974-G-T. Population data is complete.`;
+    const notice = `${subsetNotice('gnomad_r4_non_ukb', 'gnomad_r4', true)} ClinVar annotation was unavailable for: 1-55039974-G-T. Population data is complete. 1-55039974-G-T: liftover unavailable.`;
     expect((settled.structuredContent as { notice?: string }).notice).toBe(notice);
     expect(textOf(settled.content)).toContain(escapeMarkdownInline(notice));
     expect(requests.map((request) => operationOf(request.query))).toEqual([
@@ -2137,6 +2245,7 @@ describe('gnomad_get_variant filtering allele frequency (#64)', () => {
     };
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
       const request = JSON.parse(String(init?.body)) as GraphqlRequest;
+      if (request.query.includes('GnomadAbsent')) return Response.json({ data: { region: null } });
       const key = replies[operationOf(request.query) ?? ''];
       const fixture = key && SUBSET_REPLIES[key];
       if (!fixture) throw new Error(`Unmocked gnomAD document ${request.query.slice(0, 60)}`);
@@ -2385,7 +2494,7 @@ describe('gnomad_get_variant site coverage (#88)', () => {
     );
   });
 
-  it('returns site coverage on rsID lookup (2 requests) and split-retry lookup (3 requests) with zero extra requests', async () => {
+  it('selects site coverage inline on rsID and split lookups before gene annotation', async () => {
     const rsidReqs = fakeVariantCoverage();
     initGnomadService({} as never, {} as never);
     const rsidResult = await runToolContract(gnomadGetVariant, {
@@ -2396,6 +2505,7 @@ describe('gnomad_get_variant site coverage (#88)', () => {
     expect(rsidReqs.map((r) => operationOf(r.query))).toEqual([
       'GnomadVariantByRsid',
       'GnomadClinvar',
+      'GnomadGeneFlags',
     ]);
     expect(selectedVariantCoverageFields(rsidReqs[0]!.query)).toEqual({
       exome: [...COVERAGE_TRACK_FIELDS],
@@ -2416,6 +2526,7 @@ describe('gnomad_get_variant site coverage (#88)', () => {
       'GnomadVariant',
       'GnomadVariantOnly',
       'GnomadClinvar',
+      'GnomadGeneFlags',
     ]);
     expect(selectedVariantCoverageFields(splitReqs[1]!.query)).toEqual({
       exome: [...COVERAGE_TRACK_FIELDS],

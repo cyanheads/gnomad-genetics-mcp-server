@@ -144,6 +144,11 @@ function clinvarRow(i: number): ClinVarRow {
 
 /** Serve one complete ClinVar window. */
 function serveClinvar(rows: ClinVarRow[]) {
+  // A zero-hit symbol search also asks gnomAD for suggestions.
+  if (!rows.length) {
+    vi.spyOn(gnomadModule, 'getGnomadService').mockReturnValue(realService);
+    vi.spyOn(realService, 'graphql').mockResolvedValue({ gene_search: [] });
+  }
   vi.spyOn(clinvarModule, 'getClinVarService').mockReturnValue({
     searchGene: async () => ({
       rows,
@@ -1021,9 +1026,9 @@ describe("a populations call stages each of its dataset's groups ×3 after every
         ctx: Parameters<GnomadService['consumeGeneVariants']>[3],
         consumer: Parameters<GnomadService['consumeGeneVariants']>[4],
       ) =>
-        realService.consumeGeneVariants(target, filters, dsCtx, ctx, async (stream) => {
+        realService.consumeGeneVariants(target, filters, dsCtx, ctx, async (stream, metadata) => {
           if (at === 'answer') controller.abort(cancelled);
-          return consumer(stream);
+          return consumer(stream, metadata);
         }),
     } as never);
     if (at === 'acquire') {

@@ -58,7 +58,9 @@ const ServerConfigSchema = z.object({
     .int()
     .positive()
     .default(25)
-    .describe('Maximum variant IDs accepted per gnomad_get_variant call.'),
+    .describe(
+      'Distinct variant IDs looked up per nuclear or mitochondrial batch. Extra IDs are deferred.',
+    ),
   clinvarBaseUrl: z
     .string()
     .url()

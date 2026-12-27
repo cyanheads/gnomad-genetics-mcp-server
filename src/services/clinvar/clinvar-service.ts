@@ -149,9 +149,13 @@ export function clinvarGeneSymbol(gene: string): string {
 function buildEsearchTerm(
   symbol: string,
   significance: SignificanceMatch | undefined,
-  minReviewStars: number | undefined,
+  { minReviewStars, lastEvaluatedFrom: from, lastEvaluatedTo: to }: ClinVarFilters,
 ): string {
   const clauses = [`"${symbol}"[gene]`];
+  if (from || to)
+    clauses.push(
+      `${(from ?? '1800-01-01').replaceAll('-', '/')}:${(to ?? '3000-12-31').replaceAll('-', '/')}[CLINSIG_LAST_EVAL]`,
+    );
   if (significance) clauses.push(significance.clause);
   if (minReviewStars != null && minReviewStars > 0) {
     const statuses = Object.entries(REVIEW_STATUS_STARS)
@@ -403,7 +407,7 @@ export class ClinVarService {
       return { rows: [], totalFound: 0, truncated: false, nextOffset: null, unavailableIds: [] };
     }
     const { ids, count } = await this.esearch(
-      buildEsearchTerm(symbol, significance, filters.minReviewStars),
+      buildEsearchTerm(symbol, significance, filters),
       offset,
       limit,
       ctx,
@@ -435,6 +439,20 @@ export class ClinVarService {
     if (filters.minReviewStars != null) {
       const floor = filters.minReviewStars;
       filtered = filtered.filter((r) => r.gold_stars >= floor);
+    }
+    // ESearch can match an older evaluation even when the germline summary is newer.
+    const { lastEvaluatedFrom: from, lastEvaluatedTo: to } = filters;
+    if (from || to) {
+      const evaluationDay = z.iso.date();
+      filtered = filtered.filter((row) => {
+        const day = row.last_evaluated?.slice(0, 10).replaceAll('/', '-');
+        return (
+          day != null &&
+          evaluationDay.safeParse(day).success &&
+          (!from || day >= from) &&
+          (!to || day <= to)
+        );
+      });
     }
     const truncated = offset + limit < count;
     return {

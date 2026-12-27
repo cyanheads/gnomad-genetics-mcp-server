@@ -19,7 +19,7 @@ const gnomadDataframeDescribeDef = tool('gnomad_dataframe_describe', {
   annotations: { readOnlyHint: true, openWorldHint: false, idempotentHint: true },
   input: z.object({
     canvas_id: CanvasIdSchema.describe(
-      'Canvas ID returned by gnomad_list_gene_variants or gnomad_search_clinvar.',
+      'Canvas ID returned by a gene, structural, mitochondrial or ClinVar list.',
     ),
   }),
   output: z.object({

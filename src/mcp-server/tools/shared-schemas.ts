@@ -28,7 +28,7 @@ export const datasetField = z
   .enum(GNOMAD_DATASETS)
   .optional()
   .describe(
-    `gnomAD dataset, default gnomad_r4: ${DATASET_CHOICES}. A subset keeps part of its parent release's samples (non_cancer drops cancer-study samples, non_ukb UK Biobank's) and can leave a callset unchanged: gnomad_r4_non_ukb genome counts equal gnomad_r4's, and gnomad_r2_1_non_cancer genome counts equal gnomad_r2_1's.`,
+    `Omission uses GNOMAD_DEFAULT_DATASET (initially gnomad_r4). Choices: ${DATASET_CHOICES}. A subset keeps part of its parent release's samples (non_cancer drops cancer-study samples, non_ukb UK Biobank's) and can leave a callset unchanged: gnomad_r4_non_ukb genome counts equal gnomad_r4's, and gnomad_r2_1_non_cancer genome counts equal gnomad_r2_1's.`,
   );
 
 /** Reference build selector — derived from dataset when omitted; must be coherent if both given. */
@@ -96,7 +96,7 @@ export const batchVariantIdField = z
   .string()
   .min(1)
   .describe(
-    'Variant ID — chrom-pos-ref-alt (1-based, e.g. 1-55051215-G-GA) on chromosome 1–22, X, or Y with an optional chr prefix, or an rsID (rs11591147); mitochondrial IDs (M, MT, chrM) are not served. Obtain one from ensembl_predict_variant or a VCF.',
+    'Variant ID — chrom-pos-ref-alt (1-based, e.g. 1-55051215-G-GA) on chromosome 1–22, X, or Y with an optional chr prefix, or an rsID (rs11591147); use gnomad_get_mitochondrial_variants for mitochondrial IDs (M, MT, chrM). Obtain one from ensembl_predict_variant or a VCF.',
   );
 
 /** Gene reference — HGNC symbol or Ensembl gene ID. */
@@ -127,7 +127,7 @@ export const optionalGeneField = z
   ])
   .optional()
   .describe(
-    'Gene, as an HGNC symbol or Ensembl gene ID; mitochondrial genes (e.g. MT-TL1) are not served.',
+    'Gene, as an HGNC symbol or Ensembl gene ID; use gnomad_get_mitochondrial_variants to list mitochondrial genes (e.g. MT-TL1).',
   );
 
 /**

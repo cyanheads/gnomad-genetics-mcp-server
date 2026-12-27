@@ -224,7 +224,11 @@ describe.each(REGION_TOOLS)('%s — region forms outside what gnomAD serves', (_
         data: { reason: 'mitochondrial_unsupported', retryable: false },
       });
       expect(error.data.recovery?.hint).toBe(declared('mitochondrial_unsupported'));
-      expect(error.data.recovery?.hint).toContain('https://gnomad.broadinstitute.org/');
+      expect(error.data.recovery?.hint).toContain(
+        tool === gnomadGetCoverage
+          ? 'https://gnomad.broadinstitute.org/'
+          : 'gnomad_get_mitochondrial_variants',
+      );
       expect(textOf(result)).toContain(declared('mitochondrial_unsupported'));
       expect(requests).toHaveLength(0);
     },
@@ -307,12 +311,12 @@ describe('gnomad_get_variant — mitochondrial coordinate IDs', () => {
     expect(requests.map((request) => request.variables.variantId)).toEqual(['1-55051215-G-GA']);
   });
 
-  it('declares mitochondrial_unsupported with a hint pointing at the gnomAD browser', () => {
+  it('directs mitochondrial IDs to their own tool', () => {
     const entry = gnomadGetVariant.errors?.find(
       (candidate) => candidate.reason === 'mitochondrial_unsupported',
     );
     expect(entry).toMatchObject({ code: JsonRpcErrorCode.ValidationError, thrownBy: 'service' });
-    expect(entry?.recovery).toContain('https://gnomad.broadinstitute.org/');
+    expect(entry?.recovery).toContain('gnomad_get_mitochondrial_variants');
   });
 });
 

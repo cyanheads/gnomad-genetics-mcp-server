@@ -353,7 +353,9 @@ describe('gnomad_get_variant_cooccurrence — declared failures', () => {
         data: { reason: 'cooccurrence_unavailable', recovery: { hint: declared } },
       });
       expect(text).toContain(sentence);
-      expect(text).toContain('gnomad_get_variant on dataset gnomad_r2_1');
+      expect(text).toContain(
+        'gnomad_get_variant on their GRCh38 dataset and check other_build_ids',
+      );
       expect(fetch).toHaveBeenCalledOnce();
     },
   );
@@ -465,7 +467,10 @@ describe('gnomad_get_variant_cooccurrence — definition', () => {
 
     expect(description).toContain('two GRCh37 chrom-pos-ref-alt IDs');
     expect(description).toContain('A GRCh38 ID can name a different GRCh37 variant or none');
-    expect(description).toContain('gnomad_get_variant on dataset gnomad_r2_1');
+    expect(description).toContain(
+      'other_build_ids from gnomad_get_variant on the original GRCh38 dataset',
+    );
+    expect(description).toContain('multi_nucleotide_variants');
     expect(description).toContain('multi-nucleotide variant');
     expect(description).toContain(
       'Data source: gnomAD (Broad Institute) — https://gnomad.broadinstitute.org/',

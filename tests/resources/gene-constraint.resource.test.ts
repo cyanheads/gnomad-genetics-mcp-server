@@ -51,6 +51,10 @@ function constraint(): GeneConstraint {
     obs_syn: 100,
     exp_syn: 100,
     constraint_flags: [],
+    gene_flags: null,
+    transcript_id: null,
+    transcript_type: null,
+    regional_missense_constraint: null,
     mitochondrial_constraint: null,
   };
 }
@@ -78,6 +82,7 @@ describe('gnomad://gene constraint resource', () => {
     const fake = {
       resolveDatasetContext: () => ({ dataset: 'gnomad_r4', reference_genome: 'GRCh38' }) as const,
       getGeneConstraint: vi.fn(async () => null),
+      graphql: async () => ({ gene_search: [] }),
     };
     vi.spyOn(serviceModule, 'getGnomadService').mockReturnValue(fake as never);
 

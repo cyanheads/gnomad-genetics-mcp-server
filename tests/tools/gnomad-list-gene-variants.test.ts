@@ -1070,6 +1070,7 @@ describe('gnomad_list_gene_variants handler — input contracts', () => {
 
 /** The target and filter echo every format() fixture carries (#70). */
 const ECHO = {
+  gene_flags: null,
   target: 'PCSK9',
   target_kind: 'gene' as const,
   filters: {
@@ -1457,7 +1458,7 @@ describe('gnomad_list_gene_variants unknown gene or transcript (#56)', () => {
       });
       expect(textOf(result)).toContain(message);
       expect(textOf(result)).toContain(recovery ?? '');
-      expect(sent.count).toBe(1);
+      expect(sent.count).toBe(reason === 'gene_not_found' ? 2 : 1);
     },
   );
 
@@ -2338,10 +2339,13 @@ describe('gnomad_list_gene_variants lof, lof_confidence, and annotations (#65)',
     expect(parse({ annotations: 'true' })).toBe(false);
   });
 
-  it.each(['OS', 'hc', '', 'HC '])('rejects lof_confidence %j at the schema', async (value) => {
+  it.each(['OS', 'hc', '', 'HC '])('rejects lof_confidence %j at the schema', (value) => {
     expect(
       gnomadListGeneVariants.input.safeParse({ gene: 'PCSK9', lof_confidence: value }).success,
     ).toBe(false);
+  });
+
+  it.each(['OS', ' os ', 'HC LC'])('rejects unknown lof_confidence %j', async (value) => {
     const fake = stubService([row(1)]);
 
     const result = await runToolContract(gnomadListGeneVariants, {
@@ -2351,6 +2355,23 @@ describe('gnomad_list_gene_variants lof, lof_confidence, and annotations (#65)',
 
     expect(result.isError).toBe(true);
     expect(fake.consumeGeneVariants).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['hc', 'HC', 181],
+    ['HC ', 'HC', 181],
+    [' lc ', 'LC', 23],
+    ['', null, 4544],
+  ] as const)('repairs lof_confidence %j before lookup', async (value, expected, total) => {
+    serveLive();
+    const result = await runToolContract(gnomadListGeneVariants, {
+      gene: 'PCSK9',
+      lof_confidence: value,
+    } as never);
+
+    expect(out(result)).toMatchObject({ total, filters: { lof_confidence: expected } });
+    if (expected) expect(textOf(result)).toContain(`**Filters:** lof_confidence=${expected}\n`);
+    else expect(textOf(result)).not.toContain('lof_confidence');
   });
 
   it('sends annotations false by default: rows and their lines carry lof and none of the five', async () => {
@@ -2457,8 +2478,15 @@ describe('gnomad_list_gene_variants lof, lof_confidence, and annotations (#65)',
     const keys = Object.keys(rowShape);
     const lof = keys.indexOf('lof');
     expect(keys.slice(lof - 1, lof + 6)).toEqual(['consequence_transcript', 'lof', ...ANNOTATIONS]);
-    expect(keys.slice(lof + 6).every((key) => /^a[cnf]_[a-z]+$/.test(key))).toBe(true);
-    expect(keys.slice(lof + 6)).toHaveLength(33);
+    const groups = keys.slice(lof + 6, -4);
+    expect(groups.every((key) => /^a[cnf]_[a-z]+$/.test(key))).toBe(true);
+    expect(groups).toHaveLength(33);
+    expect(keys.slice(-4)).toEqual([
+      'clinvar_significance',
+      'clinvar_review_status',
+      'clinvar_gold_stars',
+      'clinvar_variation_id',
+    ]);
     expect(rowShape.lof?.safeParse(undefined).success).toBe(false);
     for (const name of ANNOTATIONS) {
       expect(rowShape[name]?.safeParse(undefined).success).toBe(true);
@@ -2678,7 +2706,16 @@ describe('gnomad_list_gene_variants without populations sends and returns what i
       }
 
       expect(bodies).toHaveLength(4);
-      expect(sha256(bodies.join('\n'))).toBe(digest);
+      // Check the new gene selections separately before comparing the pre-#81 documents.
+      expect(bodies[1]).toContain('symbol flags canonical_transcript_id');
+      expect(bodies[2]).toContain('symbol flags canonical_transcript_id');
+      expect(bodies[3]).toContain('gene { symbol flags }');
+      const previous = bodies.map((body) =>
+        body
+          .replace('symbol flags canonical_transcript_id', 'symbol canonical_transcript_id')
+          .replace('gene { symbol flags }', 'gene { symbol }'),
+      );
+      expect(sha256(previous.join('\n'))).toBe(digest);
     },
   );
 
@@ -2712,8 +2749,13 @@ describe('gnomad_list_gene_variants without populations sends and returns what i
     const result = await runToolContract(gnomadListGeneVariants, input);
 
     expect(result.isError).toBeFalsy();
-    expect(sha256(JSON.stringify(result.structuredContent))).toBe(structured);
-    expect(sha256(textOf(result))).toBe(text);
+    // The captured roots predate gene warnings. Keep every byte of the original rows pinned.
+    const { gene_flags, ...previous } = result.structuredContent as Record<string, unknown>;
+    expect(gene_flags).toBeNull();
+    const flags = '**Gene flags:** Not available\n';
+    expect(textOf(result)).toContain(flags);
+    expect(sha256(JSON.stringify(previous))).toBe(structured);
+    expect(sha256(textOf(result).replace(flags, ''))).toBe(text);
   });
 });
 

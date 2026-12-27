@@ -390,7 +390,7 @@ describe('gnomad_dataframe_query result column names', () => {
     [
       'duplicate names',
       'SELECT n AS a, s AS a FROM t ORDER BY n',
-      ['a', 'a'],
+      ['a', 'a:1'],
       [
         { a: 1, 'a:1': 'x' },
         { a: 2, 'a:1': 'y' },
@@ -408,13 +408,13 @@ describe('gnomad_dataframe_query result column names', () => {
     [
       'a duplicate beside the name DuckDB would rename it to',
       'SELECT 1 AS a, 2 AS a, 3 AS a_1',
-      ['a', 'a', 'a_1'],
+      ['a', 'a:1', 'a_1'],
       [{ a: 1, 'a:1': 2, a_1: 3 }],
     ],
     [
       'a column joined in twice',
       'SELECT * FROM t JOIN t AS u USING (n) ORDER BY n',
-      ['n', 's', 's'],
+      ['n', 's', 's:1'],
       [
         { n: 1, s: 'x', 's:1': 'x' },
         { n: 2, s: 'y', 's:1': 'y' },

@@ -6,6 +6,7 @@
  */
 
 import type { GNOMAD_DATASETS } from '@/config/server-config.js';
+import type { RegionalConstraint } from './regional-constraint.js';
 
 /** Reference build — a gnomAD ReferenceGenomeId enum value. */
 export type ReferenceGenome = 'GRCh38' | 'GRCh37';
@@ -23,7 +24,7 @@ export type ParentDataset = Extract<Dataset, 'gnomad_r4' | 'gnomad_r3' | 'gnomad
  * Canonical genetic-ancestry group codes. The live schema returns these PLUS
  * sex-split (`_XX`/`_XY`), aggregate (`XX`/`XY`), gnomad_r2_1 subgroup
  * (`eas_jpn`, `nfe_bgr`, …), and 1000G/HGDP subpopulation (`1kg:*`, `hgdp:*`)
- * rows — the service keeps exact matches to this set only. gnomad_r4 calls the
+ * rows — only exact matches belong in the ancestry totals. gnomad_r4 calls the
  * catch-all group `remaining` (gnomad_r4_non_ukb too); every other dataset calls it `oth`,
  * kept under that ID because the releases compose it differently. v4 exomes
  * carry all but `ami` and `oth`; v4 and v3 genomes carry `ami` (Amish).
@@ -66,6 +67,25 @@ export interface PopulationFreq {
 /** One genetic-ancestry group's counts in gnomAD's joint exome + genome record. */
 export type JointPopulationFreq = Omit<PopulationFreq, 'source'>;
 
+/** A sparse population vector. Unknowns stay null even when another callset has data. */
+export interface SexVector {
+  ac: number | null;
+  af: number | null;
+  an: number | null;
+  hemizygote_count: number | null;
+  homozygote_count: number | null;
+}
+
+/** XX and XY counts, absent as a whole if neither split is available. */
+export type SexCounts = { xx: SexVector | null; xy: SexVector | null } | null;
+
+/** These groups can overlap one another and the broad ancestry groups. */
+export interface Subpopulation extends Omit<SexVector, 'hemizygote_count'> {
+  id: string;
+  set: 'subcontinental' | 'hgdp' | '1kg' | 'local_ancestry';
+  source: CallsetSource;
+}
+
 /**
  * gnomAD browser's QC verdict for a variant: `pass` when any callset carrying
  * it has an empty filter list, else `filtered`.
@@ -97,6 +117,7 @@ export interface CallsetRecord {
   filters: string[] | null;
   hemizygote_count: number | null;
   homozygote_count: number;
+  sex_counts: SexCounts;
 }
 
 /**
@@ -116,6 +137,8 @@ export interface ClinVarAnnotation {
   clinical_significance: string | null;
   clinvar_variation_id: string | null;
   gold_stars: number | null;
+  last_evaluated: string | null;
+  release_date: string | null;
   review_status: string | null;
 }
 
@@ -199,6 +222,12 @@ export interface VariantRecord {
    */
   faf95: (Faf95 & { source: 'joint' | CallsetSource }) | null;
   flags: string[];
+  frequency_comparison: {
+    p_value: number | null;
+    test: string | null;
+    groups: string[] | null;
+  } | null;
+  gene_id: string | null;
   gene_symbol: string | null;
   hemizygote_count: number | null;
   /** HGVS on transcript_id, as gnomAD gives it; null when none. */
@@ -206,6 +235,7 @@ export interface VariantRecord {
   hgvsp: string | null;
   homozygote_count: number;
   in_silico: InSilicoPredictor[];
+  joint_filters: string[] | null;
   /** Per-ancestry groups of gnomAD's joint record; empty where the dataset publishes none. */
   joint_populations: JointPopulationFreq[];
   /** LOFTEE's call, filter, and flags on transcript_id; null when none. */
@@ -214,6 +244,15 @@ export interface VariantRecord {
   lof_curations: LofCuration[];
   lof_filter: string | null;
   lof_flags: string | null;
+  multi_nucleotide_variants:
+    | {
+        combined_variant_id: string;
+        changes_amino_acids: boolean | null;
+        n_individuals: number | null;
+        other_constituent_snvs: string[];
+      }[]
+    | null;
+  other_build_ids: string[] | null;
   /** Per-ancestry vector across whichever callset(s) carry the variant — never collapsed. */
   populations: PopulationFreq[];
   /** The consequence on the gene's MANE Select (else canonical) transcript; null when gnomAD lists neither entry (the variant lies outside both). */
@@ -221,7 +260,9 @@ export interface VariantRecord {
   qc_status: QcStatus;
   reference_genome: ReferenceGenome;
   rsids: string[];
+  sex_counts: SexCounts;
   source: CallsetSource[];
+  subpopulations?: Subpopulation[];
   transcript_id: string | null;
   variant_id: string;
 }
@@ -282,6 +323,7 @@ export interface GeneConstraint {
   exp_lof: number | null;
   exp_mis: number | null;
   exp_syn: number | null;
+  gene_flags: string[] | null;
   gene_id: string;
   lof_z: number | null;
   mis_z: number | null;
@@ -303,8 +345,11 @@ export interface GeneConstraint {
   oe_syn_upper: number | null;
   pli: number | null;
   reference_genome: ReferenceGenome;
+  regional_missense_constraint: RegionalConstraint;
   symbol: string;
   syn_z: number | null;
+  transcript_id: string | null;
+  transcript_type: Exclude<ConsequenceTranscript, 'other'> | null;
 }
 
 /** gnomAD's consequence categories (pLoF, missense / inframe indel, synonymous, other), used to filter gnomad_list_gene_variants. */

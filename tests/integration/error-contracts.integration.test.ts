@@ -276,7 +276,7 @@ const PCSK9_LIFTOVER = {
 const absentVariant =
   (lifted: unknown[]): Route =>
   (request) =>
-    request.query.includes('liftover(')
+    request.query.includes('GnomadLiftover')
       ? { status: 200, body: { data: { l0: lifted } } }
       : graphqlErrors('Variant not found', { variant: null, clinvar_variant: null });
 
@@ -341,6 +341,26 @@ const getVariant: Surface<VariantInput> = {
 };
 
 const getVariantScenarios: Scenario<VariantInput>[] = [
+  {
+    label: 'a missing rsID',
+    reason: 'rsid_not_found',
+    input: { variants: ['rs199826652'] },
+    route: absentVariant([]),
+  },
+  {
+    label: 'an equivalent spelling of the CFTR deletion',
+    reason: 'variant_not_normalized',
+    input: { variants: ['7-117559591-TCTT-T'] },
+    route: (request) =>
+      request.query.includes('GnomadAbsent')
+        ? {
+            status: 200,
+            body: {
+              data: { region: null, nearby: { variants: [{ variant_id: '7-117559590-ATCT-A' }] } },
+            },
+          }
+        : absentVariant([])(request),
+  },
   {
     label: 'a reference_genome that contradicts the dataset',
     reason: 'incoherent_build',
@@ -412,6 +432,26 @@ const variantResourceSurface: Surface<string> = {
 };
 
 const variantResourceScenarios: Scenario<string>[] = [
+  {
+    label: 'a missing rsID',
+    reason: 'rsid_not_found',
+    input: variantUri('rs199826652'),
+    route: absentVariant([]),
+  },
+  {
+    label: 'an equivalent spelling of the CFTR deletion',
+    reason: 'variant_not_normalized',
+    input: variantUri('7-117559591-TCTT-T'),
+    route: (request) =>
+      request.query.includes('GnomadAbsent')
+        ? {
+            status: 200,
+            body: {
+              data: { region: null, nearby: { variants: [{ variant_id: '7-117559590-ATCT-A' }] } },
+            },
+          }
+        : absentVariant([])(request),
+  },
   {
     label: 'an ID outside the grammar',
     reason: 'invalid_variant_id',
@@ -754,6 +794,13 @@ const clinvarToolScenarios: Scenario<ToolInput>[] = (['esearch', 'esummary'] as 
     })),
 );
 
+clinvarToolScenarios.push({
+  label: 'reversed last evaluation bounds',
+  reason: 'invalid_evaluation_range',
+  input: { gene: 'CFTR', last_evaluated_from: '2026-09-01', last_evaluated_to: '2026-08-31' },
+  route: always(ESEARCH_OK),
+});
+
 // --- Assertions --------------------------------------------------------------
 
 function contractSuite<I>(surface: Surface<I>, scenarios: Scenario<I>[]): void {
@@ -776,8 +823,11 @@ function contractSuite<I>(surface: Surface<I>, scenarios: Scenario<I>[]): void {
         'invalid_variant_id',
         'variant_not_found',
         'variant_not_found_other_build',
+        'rsid_not_found',
+        'variant_not_normalized',
         'gene_not_found',
         'invalid_target',
+        'invalid_evaluation_range',
       ]);
       for (const entry of contract) {
         if (handlerOwned.has(entry.reason)) continue;
@@ -853,8 +903,23 @@ describe('gnomad://variant — other-build liftover on the wire', () => {
     expect(observed.data?.candidates).toEqual(['1-55039974-G-T']);
     expect(observed.hint).toContain('with a candidate');
     expect(requests.map((request) => request.variables)).toEqual([
-      { variantId: '1-55505647-G-T', dataset: 'gnomad_r4', referenceGenome: 'GRCh38' },
+      {
+        subpopulations: false,
+        variantId: '1-55505647-G-T',
+        dataset: 'gnomad_r4',
+        referenceGenome: 'GRCh38',
+      },
       { v0: '1-55505647-G-T', referenceGenome: 'GRCh37' },
+      {
+        chrom: '1',
+        pos: 55505647,
+        start: 55505447,
+        stop: 55505647,
+        dataset: 'gnomad_r4',
+        variantDataset: 'gnomad_r4',
+        referenceGenome: 'GRCh38',
+        lookForAlleles: false,
+      },
     ]);
   });
 });

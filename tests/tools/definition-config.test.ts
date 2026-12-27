@@ -36,16 +36,28 @@ const disabledReason = (definition: object) =>
   (definition as { __mcpDisabled?: { reason: string } }).__mcpDisabled?.reason;
 
 describe('definition configuration', () => {
+  it('keeps aliases past the distinct lookup budget', async () => {
+    vi.stubEnv('GNOMAD_MAX_VARIANT_BATCH', '1');
+    const { selectVariantBatch } = await import('@/mcp-server/tools/variant-batch.js');
+    expect(selectVariantBatch(['a', 'b', 'A', 'B'], (id) => id.toUpperCase())).toEqual({
+      ids: ['A'],
+      items: [
+        { variant: 'a', index: 0 },
+        { variant: 'A', index: 0 },
+      ],
+      deferred: ['b', 'B'],
+    });
+  });
   it('characterizes schema and description agreement for an exported cap', async () => {
     vi.stubEnv('GNOMAD_MAX_VARIANT_BATCH', '2');
     const { variant } = await definitions();
     expect(z.toJSONSchema(variant.input)).toMatchObject({
-      properties: { variants: { maxItems: 2 } },
+      properties: { variants: { maxItems: 500 } },
     });
     expect(variant.input.shape.variants.description).toContain('2');
     expect(variant.input.safeParse({ variants: ['1-1-A-T', '1-2-A-T'] }).success).toBe(true);
     expect(variant.input.safeParse({ variants: ['1-1-A-T', '1-2-A-T', '1-3-A-T'] }).success).toBe(
-      false,
+      true,
     );
   });
 
@@ -119,7 +131,7 @@ describe('definition configuration', () => {
       vi.stubEnv('GNOMAD_DATAFRAME_DROP_ENABLED', value);
       const { variant } = await definitions();
       expect(z.toJSONSchema(variant.input)).toMatchObject({
-        properties: { variants: { maxItems: 25 } },
+        properties: { variants: { maxItems: 500 } },
       });
       const { getServerConfig } = await import('@/config/server-config.js');
       expect(getServerConfig()).toMatchObject({ maxVariantBatch: 25, dataframeDropEnabled: false });

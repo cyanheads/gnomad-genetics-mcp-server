@@ -61,6 +61,20 @@ describe('createApp wiring', () => {
     },
   );
 
+  it.each(['gnomad_r4', 'exac'])(
+    'identifies the configurable dataset default under %s',
+    async (dataset) => {
+      vi.stubEnv('GNOMAD_DEFAULT_DATASET', dataset);
+      await import('@/index.js');
+      const options = createApp.mock.calls[0]?.[0];
+      expect(options.instructions).toContain('GNOMAD_DEFAULT_DATASET');
+      const { datasetField } = await import('@/mcp-server/tools/shared-schemas.js');
+      expect(datasetField.description).toContain('GNOMAD_DEFAULT_DATASET');
+      const { getServerConfig } = await import('@/config/server-config.js');
+      expect(getServerConfig().defaultDataset).toBe(dataset);
+    },
+  );
+
   it('keeps CANVAS_PROVIDER_TYPE=none disabled', { timeout: 30_000 }, async () => {
     vi.stubEnv('CANVAS_PROVIDER_TYPE', 'none');
 

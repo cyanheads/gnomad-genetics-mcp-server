@@ -14,6 +14,7 @@ import { CanvasIdSchema } from '@cyanheads/mcp-ts-core/canvas';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { isCanvasEnabled, isDataframeDropEnabled } from '@/config/server-config.js';
 import { getCanvas } from '@/services/canvas-accessor.js';
+import { withTableWrite } from '../table-write.js';
 
 const gnomadDataframeDropDef = tool('gnomad_dataframe_drop', {
   title: 'gnomad-genetics-mcp-server: dataframe drop',
@@ -71,7 +72,9 @@ const gnomadDataframeDropDef = tool('gnomad_dataframe_drop', {
       }
       throw err;
     });
-    const dropped = await instance.drop(input.table_name);
+    const dropped = await withTableWrite(instance.canvasId, input.table_name, ctx, () =>
+      instance.drop(input.table_name),
+    );
     ctx.log.info('gnomad_dataframe_drop executed', {
       canvas_id: instance.canvasId,
       table_name: input.table_name,

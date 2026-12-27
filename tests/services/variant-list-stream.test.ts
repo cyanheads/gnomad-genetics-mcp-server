@@ -80,6 +80,7 @@ describe('streamVariantList', () => {
           chrom: '1',
           gene_id: 'ENSG00000169174',
           symbol: 'PCSK9',
+          flags: [],
           canonical_transcript_id: 'ENST00000302118',
           mane_select_transcript: { ensembl_id: 'ENST00000302118' },
           variants: [
@@ -106,6 +107,7 @@ describe('streamVariantList', () => {
     );
 
     expect(meta).toEqual({
+      flags: [],
       primary: { id: 'ENST00000302118', kind: 'mane_select' },
       gene: { gene_id: 'ENSG00000169174', gene_symbol: 'PCSK9' },
     });
@@ -126,6 +128,7 @@ describe('streamVariantList', () => {
       'GRCh37',
     );
     expect(gene.meta).toEqual({
+      flags: null,
       primary: { id: 'ENST00000302118', kind: 'canonical' },
       gene: { gene_id: 'ENSG00000169174', gene_symbol: 'PCSK9' },
     });
@@ -141,6 +144,7 @@ describe('streamVariantList', () => {
       'GRCh38',
     );
     expect(tx.meta).toEqual({
+      flags: null,
       primary: null,
       gene: { gene_id: 'ENSG00000102001', gene_symbol: 'CACNA1F' },
     });

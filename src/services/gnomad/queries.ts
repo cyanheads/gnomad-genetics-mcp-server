@@ -30,7 +30,7 @@
  * manual LoF curation verdicts (null when it has none). `joint` is
  * gnomAD's combined exome + genome record, published on gnomad_r4 only (null
  * elsewhere); it has no `af` field. Each callset's `filters` is its QC verdict.
- * `joint.filters` is not selected: it carries joint-level flags
+ * `joint.filters` carries separate joint-level flags
  * (`discrepant_frequencies`, `not_called_in_*`) and disagrees between the detail
  * and list documents for the same variant (1-55039866-G-A: `[]` here, `["AC0"]`
  * in the list), so it never decides QC status. Each record's `faf95` is
@@ -49,6 +49,7 @@ variant_id
 reference_genome
 rsids
 flags
+multi_nucleotide_variants { combined_variant_id changes_amino_acids n_individuals other_constituent_snvs }
 exome {
   ac
   an
@@ -68,13 +69,16 @@ genome {
   filters
   faf95 { popmax popmax_population }
   populations { id ac an homozygote_count hemizygote_count }
+  local_ancestry_populations @include(if: $subpopulations) { id ac an }
 }
 joint {
+  filters
   ac
   an
   homozygote_count
   hemizygote_count
   faf95 { popmax popmax_population }
+  freq_comparison_stats { stat_union { p_value stat_test_name gen_ancs } }
   populations { id ac an homozygote_count hemizygote_count }
 }
 transcript_consequences {
@@ -97,24 +101,35 @@ coverage {
   genome { mean median over_1 over_5 over_10 over_15 over_20 over_25 over_30 over_50 over_100 }
 }`;
 
-/**
- * Single-variant population record by chrom-pos-ref-alt variantId + joined
- * ClinVar significance. `clinvar_variant` is a sibling top-level field (NOT
- * nested in `variant`) and takes `reference_genome`, not `dataset`.
- * Per-population AF is absent upstream and computed client-side as ac/an.
- * A reply carrying errors beside a populated `variant` is discarded and the
- * lookup re-sent as VARIANT_ONLY_QUERY and CLINVAR_BY_VARIANT_ID_QUERY.
- */
-export const VARIANT_QUERY = `
-query GnomadVariant($variantId: String!, $dataset: DatasetId!, $referenceGenome: ReferenceGenomeId!) {
-  variant(variantId: $variantId, dataset: $dataset) { ${VARIANT_SELECTION} }
+type LiftArgument = 'source_variant_id' | 'liftover_variant_id';
+
+const CLINVAR_ROOT = `
   clinvar_variant(variant_id: $variantId, reference_genome: $referenceGenome) {
     clinical_significance
     review_status
     gold_stars
     clinvar_variation_id
-  }
-}` as const;
+    last_evaluated
+  }`;
+
+/** A resolved nuclear ID can fetch both joins together. Mitochondrial IDs skip liftover. */
+function variantJoins(argument?: LiftArgument) {
+  const lift = argument
+    ? `liftover(${argument}: $variantId, reference_genome: $referenceGenome) { source { variant_id } liftover { variant_id } }`
+    : '';
+  return `${CLINVAR_ROOT}
+  meta { clinvar_release_date }
+  ${lift}`;
+}
+
+/** A coordinate lookup with both joins, split on errors beside a populated variant. */
+export function variantQuery(argument: LiftArgument) {
+  return `
+query GnomadVariant($variantId: String!, $dataset: DatasetId!, $referenceGenome: ReferenceGenomeId!, $subpopulations: Boolean!) {
+  variant(variantId: $variantId, dataset: $dataset) { ${VARIANT_SELECTION} }
+  ${variantJoins(argument)}
+}`;
+}
 
 /**
  * Resolve a single variant by rsID. gnomAD's `variant(variantId:)` rejects
@@ -123,7 +138,7 @@ query GnomadVariant($variantId: String!, $dataset: DatasetId!, $referenceGenome:
  * resolved variant_id) since the join needs a chrom-pos-ref-alt.
  */
 export const VARIANT_BY_RSID_QUERY = `
-query GnomadVariantByRsid($rsid: String!, $dataset: DatasetId!) {
+query GnomadVariantByRsid($rsid: String!, $dataset: DatasetId!, $subpopulations: Boolean!) {
   variant(rsid: $rsid, dataset: $dataset) { ${VARIANT_SELECTION} }
 }` as const;
 
@@ -140,7 +155,7 @@ query GnomadVariantSearch($query: String!, $dataset: DatasetId!) {
  * attribute an error to the variant rather than to the ClinVar join.
  */
 export const VARIANT_ONLY_QUERY = `
-query GnomadVariantOnly($variantId: String!, $dataset: DatasetId!) {
+query GnomadVariantOnly($variantId: String!, $dataset: DatasetId!, $subpopulations: Boolean!) {
   variant(variantId: $variantId, dataset: $dataset) { ${VARIANT_SELECTION} }
 }` as const;
 
@@ -148,15 +163,12 @@ query GnomadVariantOnly($variantId: String!, $dataset: DatasetId!) {
  * ClinVar join for a variant_id on its own — the rsID path's second hop, and
  * the ClinVar half of a split coordinate lookup.
  */
-export const CLINVAR_BY_VARIANT_ID_QUERY = `
+export function clinvarQuery(argument?: LiftArgument, isolated = false) {
+  return `
 query GnomadClinvar($variantId: String!, $referenceGenome: ReferenceGenomeId!) {
-  clinvar_variant(variant_id: $variantId, reference_genome: $referenceGenome) {
-    clinical_significance
-    review_status
-    gold_stars
-    clinvar_variation_id
-  }
-}` as const;
+  ${isolated ? CLINVAR_ROOT : variantJoins(argument)}
+}`;
+}
 
 /**
  * gnomAD's liftover table for several variant IDs in one request: alias `l<i>`
@@ -166,10 +178,7 @@ query GnomadClinvar($variantId: String!, $referenceGenome: ReferenceGenomeId!) {
  * when the table holds no entry. gnomAD fails the whole document with an HTTP
  * 500 when any variable is an rsID, so only coordinate IDs belong in it.
  */
-export function liftoverQuery(
-  count: number,
-  argument: 'source_variant_id' | 'liftover_variant_id',
-): string {
+export function liftoverQuery(count: number, argument: LiftArgument): string {
   const indexes = Array.from({ length: count }, (_, index) => index);
   const variables = indexes.map((index) => `$v${index}: String!`).join(', ');
   const fields = indexes
@@ -196,6 +205,13 @@ ${fields}
 const GENE_CONSTRAINT_SELECTION = `
 gene_id
 symbol
+flags
+canonical_transcript_id
+mane_select_transcript { ensembl_id }
+gnomad_v2_regional_missense_constraint @include(if: $regional) {
+  passed_qc has_no_rmc_evidence
+  regions { start stop aa_start aa_stop obs_mis exp_mis obs_exp p_value }
+}
 gnomad_constraint {
   pli oe_lof oe_lof_lower oe_lof_upper oe_lof_percentile
   oe_mis oe_mis_lower oe_mis_upper oe_syn oe_syn_lower oe_syn_upper
@@ -221,13 +237,13 @@ mitochondrial_constraint {
 
 /** Gene loss-of-function constraint, by gene symbol. */
 export const GENE_CONSTRAINT_BY_SYMBOL_QUERY = `
-query GnomadGeneConstraintBySymbol($gene: String!, $referenceGenome: ReferenceGenomeId!) {
+query GnomadGeneConstraintBySymbol($gene: String!, $referenceGenome: ReferenceGenomeId!, $regional: Boolean!) {
   gene(gene_symbol: $gene, reference_genome: $referenceGenome) { ${GENE_CONSTRAINT_SELECTION} }
 }` as const;
 
 /** Gene loss-of-function constraint, by Ensembl gene ID. */
 export const GENE_CONSTRAINT_BY_ID_QUERY = `
-query GnomadGeneConstraintById($gene: String!, $referenceGenome: ReferenceGenomeId!) {
+query GnomadGeneConstraintById($gene: String!, $referenceGenome: ReferenceGenomeId!, $regional: Boolean!) {
   gene(gene_id: $gene, reference_genome: $referenceGenome) { ${GENE_CONSTRAINT_SELECTION} }
 }` as const;
 
@@ -299,7 +315,7 @@ const listVariables = (populations: boolean) =>
  */
 function variantListQueries(populations: boolean) {
   const variables = listVariables(populations);
-  const geneSelection = `chrom gene_id symbol canonical_transcript_id mane_select_transcript { ensembl_id } ${variantListSelection(false, populations)}`;
+  const geneSelection = `chrom gene_id symbol flags canonical_transcript_id mane_select_transcript { ensembl_id } ${variantListSelection(false, populations)}`;
   return {
     geneBySymbol: `
 query GnomadGeneVariantsBySymbol($gene: String!, $dataset: DatasetId!, $referenceGenome: ReferenceGenomeId!, ${variables}) {
@@ -311,7 +327,7 @@ query GnomadGeneVariantsById($gene: String!, $dataset: DatasetId!, $referenceGen
 }`,
     transcript: `
 query GnomadTranscriptVariants($transcriptId: String!, $dataset: DatasetId!, $referenceGenome: ReferenceGenomeId!, ${variables}) {
-  transcript(transcript_id: $transcriptId, reference_genome: $referenceGenome) { chrom gene_id gene { symbol } ${variantListSelection(false, populations)} }
+  transcript(transcript_id: $transcriptId, reference_genome: $referenceGenome) { chrom gene_id gene { symbol flags } ${variantListSelection(false, populations)} }
 }`,
     region: `
 query GnomadRegionVariants($chrom: String!, $start: Int!, $stop: Int!, $dataset: DatasetId!, $referenceGenome: ReferenceGenomeId!, ${variables}) {
@@ -327,7 +343,7 @@ export const VARIANT_LIST_QUERIES = {
 } as const;
 
 /** Shared coverage selection — gnomAD's exome and genome histogram buckets. */
-const COVERAGE_SELECTION = `
+export const COVERAGE_SELECTION = `
 coverage(dataset: $dataset) {
   exome { pos mean median over_1 over_5 over_10 over_15 over_20 over_25 over_30 over_50 over_100 }
   genome { pos mean median over_1 over_5 over_10 over_15 over_20 over_25 over_30 over_50 over_100 }
@@ -342,17 +358,17 @@ const FEATURE_COVERAGE_SELECTION = `chrom exons { start stop } ${COVERAGE_SELECT
 
 export const GENE_COVERAGE_BY_SYMBOL_QUERY = `
 query GnomadGeneCoverageBySymbol($gene: String!, $dataset: DatasetId!, $referenceGenome: ReferenceGenomeId!) {
-  gene(gene_symbol: $gene, reference_genome: $referenceGenome) { ${FEATURE_COVERAGE_SELECTION} }
+  gene(gene_symbol: $gene, reference_genome: $referenceGenome) { flags ${FEATURE_COVERAGE_SELECTION} }
 }` as const;
 
 export const GENE_COVERAGE_BY_ID_QUERY = `
 query GnomadGeneCoverageById($gene: String!, $dataset: DatasetId!, $referenceGenome: ReferenceGenomeId!) {
-  gene(gene_id: $gene, reference_genome: $referenceGenome) { ${FEATURE_COVERAGE_SELECTION} }
+  gene(gene_id: $gene, reference_genome: $referenceGenome) { flags ${FEATURE_COVERAGE_SELECTION} }
 }` as const;
 
 export const TRANSCRIPT_COVERAGE_QUERY = `
 query GnomadTranscriptCoverage($transcriptId: String!, $dataset: DatasetId!, $referenceGenome: ReferenceGenomeId!) {
-  transcript(transcript_id: $transcriptId, reference_genome: $referenceGenome) { ${FEATURE_COVERAGE_SELECTION} }
+  transcript(transcript_id: $transcriptId, reference_genome: $referenceGenome) { gene { flags } ${FEATURE_COVERAGE_SELECTION} }
 }` as const;
 
 export const REGION_COVERAGE_QUERY = `

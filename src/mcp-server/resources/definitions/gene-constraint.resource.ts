@@ -10,13 +10,15 @@
 import { resource, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { GNOMAD_DATASETS } from '@/config/server-config.js';
+import { throwGeneNotFound } from '@/services/gnomad/gene-annotations.js';
 import { getGnomadService } from '@/services/gnomad/gnomad-service.js';
 import type { Dataset } from '@/services/gnomad/types.js';
+import { UPSTREAM_CALL_BUDGET_MS } from '@/services/upstream-deadline.js';
 import { DATASET_CHOICES } from '../../tools/shared-schemas.js';
 
 export const geneConstraintResource = resource('gnomad://gene/{dataset}/{gene}/constraint', {
   description:
-    'gnomAD loss-of-function constraint for a gene — pLI, LOEUF (oe_lof_upper) with CI and gnomAD’s LOEUF percentile (v4.1.2 only), observed/expected ratios with 90% intervals for missense and synonymous, and Z-scores, with constraint_release naming the release they come from. Mirrors gnomad_get_gene_constraint: the exac segment serves ExAC r0.3 constraint (pLI, Z-scores, and counts only), and gnomad_r3 serves the GRCh38 gnomAD v4.1.2 table because gnomAD publishes no v3 constraint. gnomAD publishes no subset constraint either, so a subset segment reads its parent release’s table and the record echoes the subset as dataset. gnomAD recommends LOEUF < 0.45 to call a gene LoF-intolerant on v4.1.2 and LOEUF < 0.35 on v2.1.1; on exac, which has no LOEUF, pLI (>0.9 intolerant) is the intolerance measure. A mitochondrial gene’s constraint comes back in mitochondrial_constraint (kind protein or rna, sums of maximum heteroplasmy rather than variant counts), the same table on every segment and null for a nuclear gene. The gene segment is an HGNC symbol or Ensembl gene ID.\nData source: gnomAD (Broad Institute) — https://gnomad.broadinstitute.org/',
+    'gnomAD loss-of-function constraint for a gene — pLI, LOEUF (oe_lof_upper) with CI and gnomAD’s LOEUF percentile (v4.1.2 only), observed/expected ratios with 90% intervals for missense and synonymous, and Z-scores, with constraint_release naming the release they come from. Includes gene flags, the preferred transcript and v2.1 regional missense constraint where available. Mirrors gnomad_get_gene_constraint: the exac segment serves ExAC r0.3 constraint (pLI, Z-scores, and counts only), and gnomad_r3 serves the GRCh38 gnomAD v4.1.2 table because gnomAD publishes no v3 constraint. gnomAD publishes no subset constraint either, so a subset segment reads its parent release’s table and the record echoes the subset as dataset. gnomAD recommends LOEUF < 0.45 to call a gene LoF-intolerant on v4.1.2 and LOEUF < 0.35 on v2.1.1; on exac, which has no LOEUF, pLI (>0.9 intolerant) is the intolerance measure. A mitochondrial gene’s constraint comes back in mitochondrial_constraint (kind protein or rna, sums of maximum heteroplasmy rather than variant counts), the same table on every segment and null for a nuclear gene. The gene segment is an HGNC symbol or Ensembl gene ID.\nData source: gnomAD (Broad Institute) — https://gnomad.broadinstitute.org/',
   name: 'gnomAD gene constraint',
   mimeType: 'application/json',
   params: z.object({
@@ -26,6 +28,7 @@ export const geneConstraintResource = resource('gnomad://gene/{dataset}/{gene}/c
   errors: [
     {
       reason: 'gene_not_found',
+      thrownBy: 'service',
       code: JsonRpcErrorCode.NotFound,
       when: 'No gene matched the symbol or Ensembl ID in this build.',
       recovery:
@@ -83,12 +86,10 @@ export const geneConstraintResource = resource('gnomad://gene/{dataset}/{gene}/c
   async handler(params, ctx) {
     const svc = getGnomadService();
     const dsCtx = svc.resolveDatasetContext(params.dataset as Dataset);
+    const deadline = Date.now() + UPSTREAM_CALL_BUDGET_MS;
     const constraint = await svc.getGeneConstraint(params.gene, dsCtx, ctx);
     if (!constraint) {
-      throw ctx.fail(
-        'gene_not_found',
-        `Gene "${params.gene}" not found in ${dsCtx.reference_genome}.`,
-      );
+      return throwGeneNotFound(svc, params.gene, dsCtx.reference_genome, ctx, deadline);
     }
     return constraint;
   },

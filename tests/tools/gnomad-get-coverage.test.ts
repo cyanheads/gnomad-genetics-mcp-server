@@ -165,6 +165,7 @@ describe('gnomad_get_coverage handler', () => {
       gnomadGetCoverage.format?.({
         target: 'PCSK9',
         target_kind: 'gene',
+        gene_flags: null,
         summaries: [],
         dataset: 'gnomad_r4',
         coverage_dataset: 'gnomad_r4',
@@ -181,6 +182,7 @@ describe('gnomad_get_coverage handler', () => {
       gnomadGetCoverage.format?.({
         target: 'PCSK9',
         target_kind: 'gene',
+        gene_flags: null,
         summaries: [summary('exome'), { ...summary('genome'), bucket_count: 7, bucket_size: 15 }],
         dataset: 'gnomad_r4',
         coverage_dataset: 'gnomad_r4',
@@ -192,19 +194,20 @@ describe('gnomad_get_coverage handler', () => {
     expect(text).toBe(
       [
         '**Coverage — gene:** PCSK9',
+        '**Gene flags:** Not available',
         '**Dataset:** gnomad_r4 (GRCh38)',
         '',
         '### exome (100 positions)',
         '**Target bases:** 100 | **Missing bases:** 0 (callability unknown)',
         '**Buckets:** 100 × 1 bp',
-        '**Mean depth:** 45.2 | **Median depth:** 44.0',
-        '**Frac ≥:** 1×=100.0% 5×=99.0% 10×=98.0% 15×=97.0% 20×=95.0% 25×=90.0% 30×=85.0% 50×=50.0% 100×=10.0%',
+        '**Mean depth:** 45.2 | **Median depth:** 44',
+        '**Frac ≥:** 1×=1 5×=0.99 10×=0.98 15×=0.97 20×=0.95 25×=0.9 30×=0.85 50×=0.5 100×=0.1',
         '',
         '### genome (100 positions)',
         '**Target bases:** 100 | **Missing bases:** 0 (callability unknown)',
         '**Buckets:** 7 × 15 bp — depths and fractions average the buckets, not single bases',
-        '**Mean depth:** 45.2 | **Median depth:** 44.0',
-        '**Frac ≥:** 1×=100.0% 5×=99.0% 10×=98.0% 15×=97.0% 20×=95.0% 25×=90.0% 30×=85.0% 50×=50.0% 100×=10.0%',
+        '**Mean depth:** 45.2 | **Median depth:** 44',
+        '**Frac ≥:** 1×=1 5×=0.99 10×=0.98 15×=0.97 20×=0.95 25×=0.9 30×=0.85 50×=0.5 100×=0.1',
       ].join('\n'),
     );
   });
@@ -243,13 +246,14 @@ describe('gnomad_get_coverage over live gnomAD coverage buckets (#45)', () => {
     expect(textOf(result)).toBe(
       [
         '**Coverage — gene:** PCSK9',
+        '**Gene flags:** Not available',
         '**Dataset:** gnomad_r4 (GRCh38)',
         '',
         '### genome (7811 positions)',
         '**Target bases:** 7811 | **Missing bases:** 0 (callability unknown)',
         '**Buckets:** 535 × 15 bp — depths and fractions average the buckets, not single bases',
-        '**Mean depth:** 32.5 | **Median depth:** 33.0',
-        '**Frac ≥:** 1×=99.5% 5×=99.5% 10×=99.5% 15×=99.5% 20×=96.9% 25×=87.6% 30×=70.6% 50×=3.1% 100×=1.0%',
+        '**Mean depth:** 32.49755523382596 | **Median depth:** 33',
+        '**Frac ≥:** 1×=0.9950280373831775 5×=0.9950280373831775 10×=0.9950093457943924 15×=0.9945046728971961 20×=0.9690093457943999 25×=0.8762990654205581 30×=0.7061308411214963 50×=0.031495327102803505 100×=0.00999999999999987',
       ].join('\n'),
     );
   });
@@ -263,6 +267,7 @@ describe('gnomad_get_coverage over live gnomAD coverage buckets (#45)', () => {
     expect(gnomadGetCoverage.output.parse(result.structuredContent)).toEqual({
       target: '1-55039974-55039974',
       target_kind: 'region',
+      gene_flags: null,
       summaries: [
         {
           source: 'exome',
@@ -310,19 +315,20 @@ describe('gnomad_get_coverage over live gnomAD coverage buckets (#45)', () => {
     expect(textOf(result)).toBe(
       [
         '**Coverage — region:** 1-55039974-55039974',
+        '**Gene flags:** Not available',
         '**Dataset:** gnomad_r4 (GRCh38)',
         '',
         '### exome (1 positions)',
         '**Target bases:** 1 | **Missing bases:** 0 (callability unknown)',
         '**Buckets:** 1 × 1 bp',
-        '**Mean depth:** 56.1 | **Median depth:** 31.0',
-        '**Frac ≥:** 1×=100.0% 5×=100.0% 10×=98.0% 15×=97.0% 20×=96.0% 25×=91.0% 30×=62.0% 50×=32.0% 100×=19.0%',
+        '**Mean depth:** 56.13959972474064 | **Median depth:** 31',
+        '**Frac ≥:** 1×=1 5×=1 10×=0.98 15×=0.97 20×=0.96 25×=0.91 30×=0.62 50×=0.32 100×=0.19',
         '',
         '### genome (1 positions)',
         '**Target bases:** 1 | **Missing bases:** 0 (callability unknown)',
         '**Buckets:** 1 × 1 bp',
-        '**Mean depth:** 35.6 | **Median depth:** 34.0',
-        '**Frac ≥:** 1×=100.0% 5×=100.0% 10×=100.0% 15×=100.0% 20×=100.0% 25×=94.0% 30×=80.0% 50×=9.0% 100×=1.0%',
+        '**Mean depth:** 35.59847702992943 | **Median depth:** 34',
+        '**Frac ≥:** 1×=1 5×=1 10×=1 15×=1 20×=1 25×=0.94 30×=0.8 50×=0.09 100×=0.01',
       ].join('\n'),
     );
   });
@@ -380,7 +386,12 @@ describe('gnomad_get_coverage blank transcript_id (#31)', () => {
     const result = await runToolContract(gnomadGetCoverage, { ...other, transcript_id: '   ' });
 
     expect(result.isError).toBeFalsy();
-    expect(fake.getCoverage).toHaveBeenCalledWith(target, expect.anything(), expect.anything());
+    expect(fake.getCoverage).toHaveBeenCalledWith(
+      target,
+      expect.anything(),
+      expect.anything(),
+      expect.any(Function),
+    );
     expect(result.structuredContent).toMatchObject({ target: target.value });
   });
 
@@ -405,6 +416,7 @@ describe('gnomad_get_coverage blank transcript_id (#31)', () => {
       { kind: 'transcript', value: 'ENST00000302118' },
       expect.anything(),
       expect.anything(),
+      expect.any(Function),
     );
   });
 });
@@ -423,6 +435,7 @@ describe('gnomad_get_coverage blank gene (#31)', () => {
       { kind: 'region', value: '1-55039974-55039980' },
       expect.anything(),
       expect.anything(),
+      expect.any(Function),
     );
     expect(result.structuredContent).toMatchObject({ target_kind: 'region' });
   });
@@ -463,6 +476,7 @@ describe('gnomad_get_coverage blank gene (#31)', () => {
       { kind: 'gene', value: 'PCSK9' },
       expect.anything(),
       expect.anything(),
+      expect.any(Function),
     );
   });
 });
@@ -531,6 +545,7 @@ describe('gnomad_get_coverage identifier normalization (#62)', () => {
       { kind: 'region', value: '1-55039447-55064852' },
       expect.anything(),
       expect.anything(),
+      expect.any(Function),
     );
     expect(result.structuredContent).toMatchObject({ target: '1-55039447-55064852' });
   });
@@ -545,6 +560,7 @@ describe('gnomad_get_coverage identifier normalization (#62)', () => {
       { kind: 'gene', value: 'PCSK9' },
       expect.anything(),
       expect.anything(),
+      expect.any(Function),
     );
   });
 
@@ -616,7 +632,8 @@ describe('gnomad_get_coverage unknown gene or transcript (#56)', () => {
       });
       expect(textOf(result)).toContain(message);
       expect(textOf(result)).toContain(recovery ?? '');
-      expect(requests).toHaveLength(1);
+      expect(requests).toHaveLength(reason === 'gene_not_found' ? 2 : 1);
+      if (reason === 'gene_not_found') expect(requests[1]?.query).toContain('GnomadGeneSearch');
     },
   );
 
@@ -681,6 +698,7 @@ describe('gnomad_get_coverage on a subset dataset (#68)', () => {
     expect(out).toEqual({
       target: region,
       target_kind: 'region',
+      gene_flags: null,
       summaries: gnomadGetCoverage.output.parse(parent.structuredContent).summaries,
       dataset: 'gnomad_r4_non_ukb',
       coverage_dataset: 'gnomad_r4',

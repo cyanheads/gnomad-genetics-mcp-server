@@ -1,6 +1,5 @@
 /**
- * @fileoverview Canvas staging shared by the two row-returning tools
- * (gnomad_list_gene_variants, gnomad_search_clinvar): decide fit-vs-spill on
+ * @fileoverview Canvas staging shared by row-returning tools. Decide fit-vs-spill on
  * the rows before touching the canvas, so a result that fits inline without a
  * canvas_id never mints a canvas, and a supplied canvas_id always leaves the
  * named table holding exactly this call's rows. Supports both materialized
@@ -18,6 +17,7 @@
 import type { Context } from '@cyanheads/mcp-ts-core';
 import { type ColumnSchema, type DataCanvas, spillover } from '@cyanheads/mcp-ts-core/canvas';
 import { getCanvas } from '@/services/canvas-accessor.js';
+import { withTableWrite } from './table-write.js';
 
 /** A row type's declared field names, without its `[key: string]` index signature. */
 type DeclaredKeys<Row> = keyof {
@@ -106,6 +106,16 @@ interface StageRowsBase {
 }
 
 export function stageRows<Row extends Record<string, unknown>>(
+  opts: StageRowsBase & { rows: Row[] | AsyncIterable<Row> },
+): Promise<StagedRows<Row>> {
+  // An unallocated canvas has no competing writer. Offset pages never reach staging.
+  if (opts.canvasId && getCanvas()) {
+    return withTableWrite(opts.canvasId, opts.tableName, opts.ctx, () => stage(opts));
+  }
+  return stage(opts);
+}
+
+function stage<Row extends Record<string, unknown>>(
   opts: StageRowsBase & { rows: Row[] | AsyncIterable<Row> },
 ): Promise<StagedRows<Row>> {
   if (Array.isArray(opts.rows)) {

@@ -987,10 +987,10 @@ describe("GnomadService.listGeneVariants — each row's gene (#82)", () => {
       'gene_symbol',
     ]);
     for (const gene of [bySymbol, byId]) {
-      expect(gene).toMatch(/\) \{ chrom gene_id symbol canonical_transcript_id /);
+      expect(gene).toMatch(/\) \{ chrom gene_id symbol flags canonical_transcript_id /);
     }
     expect(transcript).toMatch(
-      /\) \{ chrom gene_id gene \{ symbol \} variants\(dataset: \$dataset\)/,
+      /\) \{ chrom gene_id gene \{ symbol flags \} variants\(dataset: \$dataset\)/,
     );
   });
 

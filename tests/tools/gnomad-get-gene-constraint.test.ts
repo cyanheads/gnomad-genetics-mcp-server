@@ -59,6 +59,10 @@ function fullConstraint(): GeneConstraint {
     obs_syn: 100,
     exp_syn: 100,
     constraint_flags: ['no_exp_lof'],
+    gene_flags: null,
+    transcript_id: null,
+    transcript_type: null,
+    regional_missense_constraint: null,
     mitochondrial_constraint: null,
   };
 }
@@ -92,6 +96,10 @@ function nullConstraint(): GeneConstraint {
     obs_syn: null,
     exp_syn: null,
     constraint_flags: [],
+    gene_flags: null,
+    transcript_id: null,
+    transcript_type: null,
+    regional_missense_constraint: null,
     mitochondrial_constraint: null,
   };
 }
@@ -119,6 +127,7 @@ describe('gnomad_get_gene_constraint handler', () => {
     const fake = {
       resolveDatasetContext: realService.resolveDatasetContext.bind(realService),
       getGeneConstraint: vi.fn(async () => null),
+      graphql: async () => ({ gene_search: [] }),
     };
     vi.spyOn(serviceModule, 'getGnomadService').mockReturnValue(fake as never);
 

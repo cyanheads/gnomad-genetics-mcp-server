@@ -90,6 +90,7 @@ function stubClinvar(impl: () => Promise<ClinVarRow[]>) {
   vi.spyOn(clinvarModule, 'getClinVarService').mockReturnValue(fake as never);
   vi.spyOn(gnomadModule, 'getGnomadService').mockReturnValue({
     clinvarVariantIds: async () => ({ status: 'resolved', variantIds: new Map() }),
+    graphql: async () => ({ gene_search: [] }),
   } as never);
   return fake;
 }
@@ -449,7 +450,12 @@ describe('gnomad_search_clinvar handler — upstream failure', () => {
 /** The #70 echo of a search with no filters. */
 const NO_FILTERS = {
   gene: 'LDLR',
-  filters: { clinical_significance: null, min_review_stars: null },
+  filters: {
+    clinical_significance: null,
+    min_review_stars: null,
+    last_evaluated_from: null,
+    last_evaluated_to: null,
+  },
 };
 
 describe('gnomad_search_clinvar format()', () => {
@@ -1137,7 +1143,12 @@ describe('gnomad_search_clinvar gene and filter echo (#70)', () => {
     const sc = result.structuredContent as Record<string, unknown>;
     expect(sc.gene).toBe('PCSK9');
     // Row filters only: offset and limit never appear.
-    expect(sc.filters).toEqual({ clinical_significance: 'likely pathogenic', min_review_stars: 2 });
+    expect(sc.filters).toEqual({
+      clinical_significance: 'likely pathogenic',
+      min_review_stars: 2,
+      last_evaluated_from: null,
+      last_evaluated_to: null,
+    });
     expect(textOf(result)).toContain(
       '**Gene:** PCSK9 | **Filters:** clinical_significance=likely pathogenic, min_review_stars=2',
     );
@@ -1154,6 +1165,8 @@ describe('gnomad_search_clinvar gene and filter echo (#70)', () => {
     expect((result.structuredContent as { filters: unknown }).filters).toEqual({
       clinical_significance: null,
       min_review_stars: null,
+      last_evaluated_from: null,
+      last_evaluated_to: null,
     });
     expect(textOf(result)).toContain('**Gene:** PCSK9 | **Filters:** none');
   });

@@ -101,6 +101,7 @@ describe('GnomadService variant boundary', () => {
     const result = await svc.getVariant('1-55051215-G-GA', dsCtx, ctx);
 
     expect(requests[0]?.variables).toEqual({
+      subpopulations: false,
       variantId: '1-55051215-G-GA',
       dataset: 'gnomad_r4',
       referenceGenome: 'GRCh38',
@@ -163,7 +164,11 @@ describe('GnomadService variant boundary', () => {
     const [result] = found;
 
     expect(requests).toHaveLength(2);
-    expect(requests[0]?.variables).toEqual({ rsid: 'rs11591147', dataset: 'gnomad_r4' });
+    expect(requests[0]?.variables).toEqual({
+      rsid: 'rs11591147',
+      dataset: 'gnomad_r4',
+      subpopulations: false,
+    });
     expect(requests[1]?.variables).toEqual({
       variantId: '1-55051215-G-GA',
       referenceGenome: 'GRCh38',
@@ -787,7 +792,7 @@ describe('GnomadService joint frequencies (#53)', () => {
     const { requests } = await liveRecord('r4_784');
 
     expect(requests[0]?.query.replace(/\s+/g, ' ')).toContain(
-      'joint { ac an homozygote_count hemizygote_count faf95 { popmax popmax_population } populations { id ac an homozygote_count hemizygote_count } }',
+      'joint { filters ac an homozygote_count hemizygote_count faf95 { popmax popmax_population } freq_comparison_stats { stat_union { p_value stat_test_name gen_ancs } } populations { id ac an homozygote_count hemizygote_count } }',
     );
   });
 
@@ -1003,7 +1008,7 @@ async function listQc(variants: unknown[], dataset: 'gnomad_r4' | 'gnomad_r2_1' 
 
 describe('GnomadService QC filters (#54)', () => {
   // https://github.com/cyanheads/gnomad-genetics-mcp-server/issues/54
-  it('selects filters on both callsets of the variant and list documents, never on joint', async () => {
+  it('selects filters on both callsets of the variant and list documents, and joint warnings on detail only', async () => {
     const detail = fakeGraphql(() => ({
       data: { variant: qcDetail('1-55039974-G-T'), clinvar_variant: null },
     }));
@@ -1019,7 +1024,8 @@ describe('GnomadService QC filters (#54)', () => {
       const flat = query?.replace(/\s+/g, ' ') ?? '';
       expect(flat).toMatch(/exome \{[^}]*\bfilters\b/);
       expect(flat).toMatch(/genome \{[^}]*\bfilters\b/);
-      expect(flat).not.toMatch(/joint \{[^}]*\bfilters\b/);
+      if (query === detail[0]?.query) expect(flat).toMatch(/joint \{[^}]*\bfilters\b/);
+      else expect(flat).not.toMatch(/joint \{[^}]*\bfilters\b/);
     }
   });
 
@@ -1090,7 +1096,8 @@ describe('GnomadService QC filters (#54)', () => {
       );
 
       // qcDetail selects no faf95, which reads as null (#64).
-      const noFaf = (callset: unknown) => callset && { ...(callset as object), faf95: null };
+      const noFaf = (callset: unknown) =>
+        callset && { ...(callset as object), faf95: null, sex_counts: null };
       expect(record?.callsets).toEqual({ exome: noFaf(exome), genome: noFaf(genome) });
       expect(record?.qc_status).toBe(qcStatus);
       // The overall counts still read joint; callsets carry the per-callset view beside them.
@@ -1137,6 +1144,7 @@ describe('GnomadService QC filters (#54)', () => {
       hemizygote_count: 0,
       filters: null,
       faf95: null,
+      sex_counts: null,
     });
     expect(record?.qc_status).toBe('filtered');
   });
@@ -1454,7 +1462,11 @@ describe('GnomadService constraint routing by dataset', () => {
         createMockContext(),
       );
 
-      expect(requests[0]?.variables).toEqual({ gene: 'PCSK9', referenceGenome });
+      expect(requests[0]?.variables).toEqual({
+        gene: 'PCSK9',
+        referenceGenome,
+        regional: dataset === 'gnomad_r2_1',
+      });
       const { flags, ...metrics } = PCSK9_CONSTRAINT[referenceGenome].gnomad_constraint;
       expect(result).toMatchObject({
         gene_id: 'ENSG00000169174',
@@ -1497,8 +1509,16 @@ describe('GnomadService constraint routing by dataset', () => {
       createMockContext(),
     );
 
-    expect(requests[0]?.variables).toEqual({ gene: 'PCSK9', referenceGenome: 'GRCh37' });
+    expect(requests[0]?.variables).toEqual({
+      gene: 'PCSK9',
+      referenceGenome: 'GRCh37',
+      regional: false,
+    });
     expect(result).toEqual({
+      gene_flags: null,
+      transcript_id: null,
+      transcript_type: null,
+      regional_missense_constraint: null,
       gene_id: 'ENSG00000169174',
       symbol: 'PCSK9',
       dataset: 'exac',
@@ -1708,7 +1728,11 @@ describe('GnomadService constraint routing — a subset reads its parent release
         createMockContext(),
       );
 
-      expect(requests[0]?.variables).toEqual({ gene: 'PCSK9', referenceGenome });
+      expect(requests[0]?.variables).toEqual({
+        gene: 'PCSK9',
+        referenceGenome,
+        regional: referenceGenome === 'GRCh37',
+      });
       const { flags, ...metrics } = PCSK9_CONSTRAINT[referenceGenome].gnomad_constraint;
       expect(result).toMatchObject({
         gene_id: 'ENSG00000169174',

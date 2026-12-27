@@ -22,6 +22,12 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { isCanvasEnabled } from '@/config/server-config.js';
 import { getCanvas } from '@/services/canvas-accessor.js';
+import {
+  geneFlagNotice,
+  geneFlagsField,
+  geneFlagsText,
+  suggestOnGeneMiss,
+} from '@/services/gnomad/gene-annotations.js';
 import { getGnomadService, listRowFafField } from '@/services/gnomad/gnomad-service.js';
 import {
   type AnnotatedGeneVariantRow,
@@ -31,6 +37,7 @@ import {
   LIST_ROW_GROUPS,
   type ListRowGroup,
 } from '@/services/gnomad/types.js';
+import { UPSTREAM_CALL_BUDGET_MS } from '@/services/upstream-deadline.js';
 import { type RowColumns, rowSchema, stagedLine, stageRows } from '../canvas-staging.js';
 import { type CountLimit, clampLimit, limitSchema } from '../count-limit.js';
 import {
@@ -93,6 +100,12 @@ const TABLE_COLUMNS: RowColumns<GeneVariantRow> = {
   lof: { type: 'VARCHAR', nullable: true },
 };
 const TABLE_SCHEMA = rowSchema<GeneVariantRow>(TABLE_COLUMNS);
+const CLINVAR_COLUMNS: ColumnSchema[] = [
+  { name: 'clinvar_significance', type: 'VARCHAR', nullable: true },
+  { name: 'clinvar_review_status', type: 'VARCHAR', nullable: true },
+  { name: 'clinvar_gold_stars', type: 'BIGINT', nullable: true },
+  { name: 'clinvar_variation_id', type: 'VARCHAR', nullable: true },
+];
 /** The gene_variants table of an annotations call: every default column, then the opt-in five. */
 const ANNOTATED_TABLE_SCHEMA = rowSchema<AnnotatedGeneVariantRow>({
   ...TABLE_COLUMNS,
@@ -181,7 +194,7 @@ const GeneVariantRowSchema = z
       .number()
       .nullable()
       .describe(
-        'Hemizygote count (0 off X/Y), from the same records as ac; null when none of them reports one.',
+        'Hemizygote count (0 off X/Y), from the same records as ac; null when none of them reports one. Outside PAR, see gnomad_get_variant sex_counts.xy.an for the XY denominator.',
       ),
     faf95_max: z
       .number()
@@ -273,6 +286,18 @@ const GeneVariantRowSchema = z
         ),
       ),
     ...GROUP_FIELDS,
+    clinvar_significance: z
+      .string()
+      .nullable()
+      .optional()
+      .describe('ClinVar classification for this exact variant or null when unmatched or unknown.'),
+    clinvar_review_status: z
+      .string()
+      .nullable()
+      .optional()
+      .describe('ClinVar review status or null.'),
+    clinvar_gold_stars: z.number().nullable().optional().describe('ClinVar review stars or null.'),
+    clinvar_variation_id: z.string().nullable().optional().describe('ClinVar VariationID or null.'),
   })
   .describe('One matching gene variant.');
 
@@ -363,11 +388,17 @@ export const gnomadListGeneVariants = tool('gnomad_list_gene_variants', {
       .describe(
         `Add hgvsc, hgvsp, lof_filter, lof_flags, and rsids (pipe-joined), describing each row's transcript_id, after every default column, on the rows${IN_STAGED_TABLE}. A column toggle, not a filter: it keeps every row and filters does not echo it. It widens each row, and each page's re-fetch of the target from gnomAD, by about a quarter.`,
       ),
+    clinvar: z
+      .boolean()
+      .optional()
+      .describe(
+        `Add classification, review status, stars and VariationID from gnomAD’s ClinVar snapshot for this target and build to the rows${IN_STAGED_TABLE}. Joins by exact variant ID without filtering. On lookup failure the columns are omitted with a notice.`,
+      ),
     populations: z
       .boolean()
       .optional()
       .describe(
-        `Add ac_<group>, an_<group>, and af_<group> for each genetic-ancestry group of the dataset after every other column, on the rows${IN_STAGED_TABLE} — ${GROUP_SETS}. They read the records ac does — gnomAD's joint groups on gnomad_r4, elsewhere each group summed across those callsets — so a row's non-null ac_<group> sum to its ac and an_<group> to its an. A group none of those records lists is null; af_<group> is null when an_<group> is 0. A column toggle like annotations; it about doubles each row and each page's re-fetch of the target from gnomAD.`,
+        `Add ac_<group>, an_<group>, and af_<group> for each genetic-ancestry group of the dataset after default and annotation columns, on the rows${IN_STAGED_TABLE} — ${GROUP_SETS}. They read the records ac does — gnomAD's joint groups on gnomad_r4, elsewhere each group summed across those callsets — so a row's non-null ac_<group> sum to its ac and an_<group> to its an. A group none of those records lists is null; af_<group> is null when an_<group> is 0. A column toggle like annotations; it about doubles each row and each page's re-fetch of the target from gnomAD.`,
       ),
     offset: z
       .number()
@@ -396,6 +427,7 @@ export const gnomadListGeneVariants = tool('gnomad_list_gene_variants', {
       .enum(['gene', 'transcript', 'region'])
       .describe('Which target type was queried.'),
     filters: RowFiltersSchema,
+    gene_flags: geneFlagsField,
     preview: z.array(GeneVariantRowSchema).describe('The matching variants on this page.'),
     canvas_id: z
       .string()
@@ -486,7 +518,7 @@ export const gnomadListGeneVariants = tool('gnomad_list_gene_variants', {
       code: JsonRpcErrorCode.ValidationError,
       when: 'The gene, transcript, or region is on the mitochondrial chromosome (M or MT).',
       recovery:
-        'Mitochondrial variants are outside this server; look them up in the gnomAD browser at https://gnomad.broadinstitute.org/, or query a target on chromosomes 1–22, X, or Y.',
+        'Use gnomad_get_mitochondrial_variants with a mitochondrial gene or individual variant IDs. For mitochondrial regions see https://gnomad.broadinstitute.org/.',
       thrownBy: 'service',
     },
     {
@@ -580,11 +612,22 @@ export const gnomadListGeneVariants = tool('gnomad_list_gene_variants', {
      * service concurrency semaphore slot. passOnly selects counts in the
      * service; QC-failed rows are counted in qcFiltered first, then dropped.
      */
-    const { staged, preview, matchedCount, qcFiltered, total, untestedFaf } =
-      await svc.consumeGeneVariants(
+    const deadline = Date.now() + UPSTREAM_CALL_BUDGET_MS;
+    const {
+      staged,
+      preview,
+      matchedCount,
+      qcFiltered,
+      total,
+      untestedFaf,
+      geneFlags,
+      clinvarRelease,
+    } = await svc
+      .consumeGeneVariants(
         target,
         {
           annotations,
+          ...(input.clinvar ? { clinvar: true } : {}),
           consequenceClass: input.consequence_class,
           lofConfidence: input.lof_confidence,
           maxAf: input.max_af,
@@ -594,7 +637,8 @@ export const gnomadListGeneVariants = tool('gnomad_list_gene_variants', {
         },
         dsCtx,
         ctx,
-        async (matchedStream) => {
+        async (matchedStream, metadata) => {
+          const clinvarRelease = metadata?.clinvarRelease;
           let matchedCount = 0;
           let qcFiltered = 0;
           let total = 0;
@@ -618,7 +662,7 @@ export const gnomadListGeneVariants = tool('gnomad_list_gene_variants', {
               rows: keptRows(),
               canvasId: input.canvas_id,
               tableName: TABLE_NAME,
-              schema,
+              schema: clinvarRelease === undefined ? schema : [...schema, ...CLINVAR_COLUMNS],
               previewChars: STAGING_CHARS,
               previewLimit: limit,
               ctx,
@@ -630,6 +674,8 @@ export const gnomadListGeneVariants = tool('gnomad_list_gene_variants', {
               qcFiltered,
               total,
               untestedFaf,
+              geneFlags: metadata?.geneFlags ?? null,
+              clinvarRelease,
             };
           }
 
@@ -647,8 +693,13 @@ export const gnomadListGeneVariants = tool('gnomad_list_gene_variants', {
             qcFiltered,
             total,
             untestedFaf,
+            geneFlags: metadata?.geneFlags ?? null,
+            clinvarRelease,
           };
         },
+      )
+      .catch((error: unknown) =>
+        suggestOnGeneMiss(error, svc, target.value, dsCtx.reference_genome, ctx, deadline),
       );
     const end = input.offset + preview.length;
     const nextOffset = end < total ? end : null;
@@ -701,11 +752,20 @@ export const gnomadListGeneVariants = tool('gnomad_list_gene_variants', {
         `Staged ${staged.total} variant(s) in table "${staged.table_name}" (canvas_id ${staged.canvas_id}). Call gnomad_dataframe_describe for its columns, then gnomad_dataframe_query to run SQL over every staged row.`,
       );
     }
+    const warning = geneFlags && geneFlagNotice(geneFlags);
+    if (warning) notices.push(warning);
+    if (input.clinvar)
+      notices.push(
+        clinvarRelease === undefined
+          ? 'The gnomAD ClinVar snapshot could not be joined reliably. ClinVar columns are omitted.'
+          : `gnomAD ClinVar snapshot: ${clinvarRelease ?? 'release date unknown'}. Nulls may reflect missing snapshot entries.`,
+      );
     if (notices.length > 0) ctx.enrich.notice(notices.join(' '));
 
     return {
       target: target.value,
       target_kind: target.kind,
+      gene_flags: geneFlags,
       filters,
       preview,
       canvas_id: staged?.canvas_id ?? '',
@@ -725,6 +785,7 @@ export const gnomadListGeneVariants = tool('gnomad_list_gene_variants', {
       `## Gene variants — ${result.total} total`,
       `**Target:** ${result.target_kind} ${escapeMarkdownInline(result.target)} | **Filters:** ${filterParts(result.filters).join(', ') || 'none'}`,
       `**Dataset:** ${result.dataset} (${result.reference_genome}) | **Spilled:** ${result.spilled ? 'yes' : 'no'} | **QC filtered:** ${result.qc_filtered}`,
+      geneFlagsText(result.gene_flags),
       `**Truncated:** ${result.truncated ? 'yes' : 'no'} | **Next offset:** ${result.next_offset ?? 'none'}`,
       stagedLine(result),
       '',
@@ -777,8 +838,12 @@ export const gnomadListGeneVariants = tool('gnomad_list_gene_variants', {
         if (ac == null && an == null) return [];
         return [`${group} ${ac ?? 'n/a'}/${an ?? 'n/a'}${af != null ? ` (${af})` : ''}`];
       });
+      const clinvar =
+        r.clinvar_variation_id === undefined
+          ? ''
+          : ` | ClinVar ${escapeMarkdownInline(r.clinvar_variation_id ?? 'n/a')}: ${escapeMarkdownInline(r.clinvar_significance ?? 'n/a')} (${r.clinvar_gold_stars ?? 'n/a'}★, ${escapeMarkdownInline(r.clinvar_review_status ?? 'n/a')})`;
       lines.push(
-        `- **${escapeMarkdownInline(r.variant_id)}** | ${r.consequence_class}${r.consequence ? ` (${escapeMarkdownInline(r.consequence)})` : ''} | AF ${af} | AC ${r.ac}/${r.an} | hom ${r.homozygote_count}${r.hemizygote_count != null ? ` | hemi ${r.hemizygote_count}` : ''}${faf} | ${escapeMarkdownInline(r.source || 'none')}${r.flags ? ` | flags ${escapeMarkdownInline(r.flags)}` : ''} | QC ${r.qc_status}${callsetQc.length ? ` (${callsetQc.join(', ')})` : ''}${gene}${transcript}${transcriptCalls}${groups.length ? ` | groups ${groups.join(', ')}` : ''}`,
+        `- **${escapeMarkdownInline(r.variant_id)}** | ${r.consequence_class}${r.consequence ? ` (${escapeMarkdownInline(r.consequence)})` : ''} | AF ${af} | AC ${r.ac}/${r.an} | hom ${r.homozygote_count}${r.hemizygote_count != null ? ` | hemi ${r.hemizygote_count}` : ''}${faf} | ${escapeMarkdownInline(r.source || 'none')}${r.flags ? ` | flags ${escapeMarkdownInline(r.flags)}` : ''} | QC ${r.qc_status}${callsetQc.length ? ` (${callsetQc.join(', ')})` : ''}${gene}${transcript}${transcriptCalls}${clinvar}${groups.length ? ` | groups ${groups.join(', ')}` : ''}`,
       );
     }
     return [{ type: 'text', text: lines.join('\n') }];

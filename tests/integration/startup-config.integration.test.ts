@@ -131,8 +131,8 @@ describe.each(['node', 'bun'])('%s configuration startup', (runtime) => {
     );
     expect(
       result.tools?.find((tool) => tool.name === 'gnomad_get_variant')?.inputSchema.properties
-        .variants?.maxItems,
-    ).toBe(3);
+        .variants,
+    ).toMatchObject({ maxItems: 500, description: expect.stringContaining('3') });
     // CANVAS_PROVIDER_TYPE=none lists no dataframe tool, the drop gate's true included.
     expect(dataframeTools(result)).toEqual([]);
   });
@@ -197,7 +197,7 @@ describe.each(['node', 'bun'])('%s configuration startup', (runtime) => {
     const result = await run(runtime, 'stdio', {}, true);
     const variants = result.tools?.find((tool) => tool.name === 'gnomad_get_variant')?.inputSchema
       .properties.variants;
-    expect(variants?.maxItems).toBe(2);
+    expect(variants?.maxItems).toBe(500);
     expect(variants?.description).toContain('2');
     // The file's drop gate is true, but CANVAS_PROVIDER_TYPE=none lists no dataframe tool.
     expect(dataframeTools(result)).toEqual([]);
@@ -221,8 +221,8 @@ describe.each(['node', 'bun'])('%s configuration startup', (runtime) => {
     );
     expect(
       result.tools?.find((tool) => tool.name === 'gnomad_get_variant')?.inputSchema.properties
-        .variants?.maxItems,
-    ).toBe(25);
+        .variants,
+    ).toMatchObject({ maxItems: 500, description: expect.stringContaining('25') });
     expect(result.tools?.some((tool) => tool.name === 'gnomad_dataframe_drop')).toBe(false);
   });
 

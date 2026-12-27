@@ -28,8 +28,10 @@ import {
   normalizeSignificance,
 } from '@/services/clinvar/clinvar-service.js';
 import type { ClinVarRow, ClinVarSearchResult } from '@/services/clinvar/types.js';
+import { geneSuggestions } from '@/services/gnomad/gene-annotations.js';
 import { getGnomadService } from '@/services/gnomad/gnomad-service.js';
 import { ENSEMBL_GENE_ID } from '@/services/gnomad/identifier-normalization.js';
+import { UPSTREAM_CALL_BUDGET_MS } from '@/services/upstream-deadline.js';
 import { rowSchema, stagedLine, stageRows } from '../canvas-staging.js';
 import { type CountLimit, clampLimit, limitSchema } from '../count-limit.js';
 import { geneField } from '../shared-schemas.js';
@@ -68,6 +70,14 @@ const CANVAS_OFF_FIELD = 'Always empty: DataCanvas is off on this server.';
 /** The row filters a window applied, as the output echoes them. */
 const FiltersSchema = z
   .object({
+    last_evaluated_from: z
+      .string()
+      .nullable()
+      .describe('Inclusive germline evaluation start date or null.'),
+    last_evaluated_to: z
+      .string()
+      .nullable()
+      .describe('Inclusive germline evaluation end date or null.'),
     clinical_significance: z
       .string()
       .nullable()
@@ -191,16 +201,24 @@ const ClinVarRowSchema = z
       .string()
       .nullable()
       .describe(
-        "chrom-pos-ref-alt ID for gnomad_get_variant on a GRCh38 dataset such as the default gnomad_r4: from the canonical SPDI for SNVs, MNVs, and delins, and from gnomAD's ClinVar mapping for deletions, insertions, and duplications. Most of those indel IDs are absent from gnomAD's callsets, so gnomad_get_variant answers variant_not_found: absence evidence to pair with gnomad_get_coverage. Null for mitochondrial, multi-allele, copy-number, and imprecise structural records, and for records newer than gnomAD's ClinVar release.",
+        "chrom-pos-ref-alt ID for gnomad_get_variant on a GRCh38 dataset such as gnomad_r4: from the canonical SPDI for SNVs, MNVs, and delins, and from gnomAD's ClinVar mapping for deletions, insertions, and duplications. Most of those indel IDs are absent from gnomAD's callsets, so gnomad_get_variant answers variant_not_found: absence evidence to pair with gnomad_get_coverage. Null for mitochondrial, multi-allele, copy-number, and imprecise structural records, and for records newer than gnomAD's ClinVar release.",
       ),
   })
   .describe('One ClinVar variant record.');
 
 export const gnomadSearchClinvar = tool('gnomad_search_clinvar', {
   title: 'gnomad-genetics-mcp-server: search clinvar',
-  description: `Search ClinVar (NCBI E-utilities) for a gene and return its classified variants — the germline clinical significance with its review status, 0–4 star rating, and conditions; any somatic oncogenicity or clinical-impact classification with its own review status and tumor types; molecular consequences, submission counts, and gnomAD-compatible identifiers (canonical SPDI, rsIDs, and a GRCh38 variant ID for gnomad_get_variant) — turning the variant-level significance gnomAD joins into a gene-panel curation view. Optionally filter by germline clinical_significance (e.g. pathogenic) and a minimum germline star rating. Each call returns one window of up to limit ClinVar records; next_offset continues via offset. min_review_stars, and a clinical_significance term outside the seven that search ClinVar's classification index, are applied after the fetch, so their windows can hold fewer rows than limit and total_found is then a candidate count. ${STAGING_DESCRIPTION} Keyless, but honors NCBI_API_KEY for a higher rate limit. Credit: ClinVar, NCBI.`,
+  description: `Search ClinVar (NCBI E-utilities) for a gene and return its classified variants — the germline clinical significance with its review status, 0–4 star rating, and conditions; any somatic oncogenicity or clinical-impact classification with its own review status and tumor types; molecular consequences, submission counts, and gnomAD-compatible identifiers (canonical SPDI, rsIDs, and a GRCh38 variant ID for gnomad_get_variant) — turning the variant-level significance gnomAD joins into a gene-panel curation view. Optionally filter by germline clinical_significance (e.g. pathogenic), a minimum germline star rating or an inclusive last evaluation date range. Each call returns one window of up to limit ClinVar records; next_offset continues via offset. Date bounds, min_review_stars and a clinical_significance term outside the seven that search ClinVar's classification index are applied after the fetch, so their windows can hold fewer rows than limit and total_found is then a candidate count. ${STAGING_DESCRIPTION} Keyless, but honors NCBI_API_KEY for a higher rate limit. Credit: ClinVar, NCBI.`,
   annotations: { readOnlyHint: true, openWorldHint: true, idempotentHint: true },
   input: z.object({
+    last_evaluated_from: z.iso
+      .date()
+      .optional()
+      .describe('Include germline evaluations on or after YYYY-MM-DD. Excludes undated records.'),
+    last_evaluated_to: z.iso
+      .date()
+      .optional()
+      .describe('Include germline evaluations on or before YYYY-MM-DD. Excludes undated records.'),
     // Tool-specific override of the shared geneField: ClinVar indexes HGNC
     // symbols only. .describe() clones the field, so the shared fragment other
     // tools reuse (which legitimately accept ENSG IDs) is left untouched.
@@ -269,7 +287,7 @@ export const gnomadSearchClinvar = tool('gnomad_search_clinvar', {
       .describe('Rows in this window that passed the filters, including any beyond the preview.'),
     total_found: z
       .number()
-      .describe("ClinVar's count of records for the gene and filter terms, across every window."),
+      .describe('ESearch records across all windows, before germline post-filters.'),
     truncated: z
       .boolean()
       .describe('True when ClinVar records remain past this window; continue with next_offset.'),
@@ -293,6 +311,12 @@ export const gnomadSearchClinvar = tool('gnomad_search_clinvar', {
   },
   enrichmentTrailer: { notice: { render: escapeMarkdownInline } },
   errors: [
+    {
+      reason: 'invalid_evaluation_range',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The start date follows the end date.',
+      recovery: 'Pass last_evaluated_from on or before last_evaluated_to.',
+    },
     {
       reason: 'upstream_unavailable',
       code: JsonRpcErrorCode.ServiceUnavailable,
@@ -334,11 +358,23 @@ export const gnomadSearchClinvar = tool('gnomad_search_clinvar', {
   async handler(input, ctx) {
     // The NCBI search and gnomAD's ClinVar mapping share one call budget from here.
     const startedAt = Date.now();
+    if (
+      input.last_evaluated_from &&
+      input.last_evaluated_to &&
+      input.last_evaluated_from > input.last_evaluated_to
+    ) {
+      throw ctx.fail(
+        'invalid_evaluation_range',
+        'last_evaluated_from must be on or before last_evaluated_to.',
+      );
+    }
     const echo = {
       gene: input.gene,
       filters: {
         clinical_significance: normalizeSignificance(input.clinical_significance) ?? null,
         min_review_stars: input.min_review_stars ?? null,
+        last_evaluated_from: input.last_evaluated_from ?? null,
+        last_evaluated_to: input.last_evaluated_to ?? null,
       },
     };
     /**
@@ -373,6 +409,8 @@ export const gnomadSearchClinvar = tool('gnomad_search_clinvar', {
       {
         clinicalSignificance: input.clinical_significance,
         minReviewStars: input.min_review_stars,
+        lastEvaluatedFrom: input.last_evaluated_from,
+        lastEvaluatedTo: input.last_evaluated_to,
         offset: input.offset,
         limit,
       },
@@ -390,6 +428,22 @@ export const gnomadSearchClinvar = tool('gnomad_search_clinvar', {
     if (clamped) notices.push(clamped);
     const completeness = windowNotice({ ...echo, offset: input.offset, limit }, search);
     if (completeness) notices.push(completeness);
+    if (input.last_evaluated_from || input.last_evaluated_to)
+      notices.push(
+        'Date filters check the germline evaluation date after retrieval. total_found and next_offset refer to ESearch candidates, so a window may contain fewer matches or none.',
+      );
+    const symbol = clinvarGeneSymbol(input.gene);
+    if (search.totalFound === 0 && symbol && !filterList(echo.filters)) {
+      const hints = await geneSuggestions(
+        getGnomadService(),
+        symbol,
+        'GRCh38',
+        ctx,
+        startedAt + UPSTREAM_CALL_BUDGET_MS,
+      );
+      if (hints)
+        notices.push(`${hints.message} Retry with the intended symbol or resolve it elsewhere.`);
+    }
 
     const staged = await stageRows({
       rows,
@@ -496,6 +550,8 @@ function filterList(filters: Filters, render: (text: string) => string = (text) 
     parts.push(`clinical_significance=${render(filters.clinical_significance)}`);
   }
   if (filters.min_review_stars != null) parts.push(`min_review_stars=${filters.min_review_stars}`);
+  if (filters.last_evaluated_from) parts.push(`last_evaluated_from=${filters.last_evaluated_from}`);
+  if (filters.last_evaluated_to) parts.push(`last_evaluated_to=${filters.last_evaluated_to}`);
   return parts.length ? parts.join(', ') : undefined;
 }
 

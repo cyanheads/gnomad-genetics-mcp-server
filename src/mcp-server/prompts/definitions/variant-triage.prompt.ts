@@ -82,17 +82,17 @@ export const variantTriagePrompt = prompt('gnomad_variant_triage', {
     // rsID the coordinates are unknown until step 1 resolves the variant_id.
     const coverageStep = (() => {
       const intro =
-        "3. **Callability check (do not skip).** Settle the build first: if step 1 failed the ID as `variant_not_found_other_build`, the same string also lifts over from the other reference build. If the ID was written for that build, rerun step 1 with an ID from its `candidates` and run this check at that ID's position; if it was not, treat it as absent and run this check as written. A found variant already carries site-level `coverage` in step 1; when the variant is absent (`variant_not_found` or a settled `variant_not_found_other_build`), or when you need a `gnomad_r4` median depth or coverage over the surrounding region, confirm the *exact position* is well-covered before trusting an absence — gene-level coverage averages across the gene and can hide a poorly-covered base.";
+        "3. **Callability check (do not skip).** For `rsid_not_found`, resolve the rsID with dbSNP or Ensembl before interpreting absence. For `variant_not_normalized`, retry the stored ID in `candidates`. Settle the build first: if step 1 failed the ID as `variant_not_found_other_build`, the same string also lifts over from the other reference build. If the ID was written for that build, rerun step 1 with an ID from its `candidates` and run this check at that ID's position; otherwise, verify the original spelling and continue at the submitted position. Read any `failed[].coverage` at the submitted coordinate first. Only request a separate depth check when it is missing or more detail is needed. A found variant already carries site-level `coverage` in step 1; when the variant is absent (`variant_not_found` or a settled `variant_not_found_other_build`), or when you need a `gnomad_r4` median depth or coverage over the surrounding region, confirm the *exact position* is well-covered before trusting an absence — gene-level coverage averages across the gene and can hide a poorly-covered base.";
       const tail =
         'An absent variant at a well-covered position is informative; one at a poorly-covered position is uninterpretable — the absence may just be uncallable sequence. Missing coverage buckets or an unavailable track leave callability unknown, not zero depth; inspect missing_positions and notices before drawing a conclusion. This step is the one analysts most often skip.';
       if (normalizedVariant.kind === 'variant') {
         const [chrom, pos] = variant.split('-');
-        return `${intro} Call \`gnomad_get_coverage(region: "${chrom}-${pos}-${pos}"${datasetClause})\` for the single-position region at ${chrom}-${pos}. ${tail}`;
+        return `${intro} If needed, call \`gnomad_get_coverage(region: "${chrom}-${pos}-${pos}"${datasetClause})\` for the single-position region at ${chrom}-${pos}. ${tail}`;
       }
       const fallback = args.gene
         ? ` If exact coordinates are unavailable, \`gnomad_get_coverage(gene: "${args.gene}"${datasetClause})\` is a weaker fallback — it does not confirm the variant position.`
         : ' If exact coordinates are unavailable, gene- or transcript-level coverage is a weaker fallback that does not confirm the variant position.';
-      return `${intro} Take the chrom-pos-ref-alt \`variant_id\` that step 1 resolved and call \`gnomad_get_coverage(region: "<chrom>-<pos>-<pos>"${datasetClause})\` for that single position.${fallback} ${tail}`;
+      return `${intro} If needed, take the chrom-pos-ref-alt \`variant_id\` that step 1 resolved and call \`gnomad_get_coverage(region: "<chrom>-<pos>-<pos>"${datasetClause})\` for that single position.${fallback} ${tail}`;
     })();
 
     return [

@@ -128,6 +128,8 @@ export function fakeVariantCoverage({ clinvarFails = false } = {}): GraphqlReque
   return fakeGnomadGraphql((request) => {
     const operation = operationOf(request.query);
     const { variables } = request;
+    if (operation === 'GnomadGeneFlags')
+      return Response.json({ data: { g0: { gene_id: variables.g0, flags: [] } } });
     if (operation === 'GnomadClinvar') {
       return Response.json(
         clinvarFails
@@ -161,7 +163,7 @@ export function fakeVariantCoverage({ clinvarFails = false } = {}): GraphqlReque
       return Response.json(
         clinvarFails
           ? { errors: CLINVAR_ERRORS, data: { variant, clinvar_variant: null } }
-          : { data: { variant, clinvar_variant: null } },
+          : { data: { variant, clinvar_variant: null, liftover: [] } },
       );
     }
     throw new Error(`Unmocked gnomAD operation ${String(operation)}`);

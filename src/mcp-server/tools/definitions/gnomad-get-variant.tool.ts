@@ -17,25 +17,30 @@
  */
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
-import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
+import { internalError, JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
-import { getVariantBatchCap } from '@/config/server-config.js';
+import { absentVariants, depthRecovery } from '@/services/gnomad/absent-variants.js';
+import {
+  geneFlagNotice,
+  geneFlagsField,
+  geneFlagsText,
+  lookupGeneFlags,
+} from '@/services/gnomad/gene-annotations.js';
 import { getGnomadService, recordFafParent } from '@/services/gnomad/gnomad-service.js';
+import { UPSTREAM_CALL_BUDGET_MS } from '@/services/upstream-deadline.js';
 import {
   batchVariantIdField,
   datasetField,
   normalizeVariantIdentifier,
   referenceGenomeField,
 } from '../shared-schemas.js';
-
-/**
- * Per-call batch cap, read once at module load from GNOMAD_MAX_VARIANT_BATCH
- * (default 25). The server runs over stdio/HTTP where process env is populated
- * at startup, so reading config here lets the configured cap flow into both the
- * advertised input schema (the `maxItems` in tools/list) and parse-time
- * validation — keeping the env var, the description, and the actual limit in sync.
- */
-const MAX_VARIANT_BATCH = getVariantBatchCap();
+import {
+  deferredNotice,
+  selectVariantBatch,
+  VARIANT_INPUT_LIMIT,
+  VARIANT_LOOKUP_LIMIT,
+} from '../variant-batch.js';
+import { ClinVar } from '../variant-clinvar.js';
 
 /**
  * The per-group and per-callset count vectors read as the record's overall
@@ -72,8 +77,27 @@ const Faf95 = z.object({
     .describe('Its ancestry group (e.g. nfe); null when gnomAD names none.'),
 });
 
+const SexVector = z.object({
+  ac: z.number().nullable().describe('Allele count.'),
+  an: z.number().nullable().describe('Allele number.'),
+  af: z.number().nullable().describe('AC / AN when known and AN is positive.'),
+  homozygote_count: z.number().nullable().describe('Homozygote count.'),
+  hemizygote_count: z.number().nullable().describe('Hemizygote count.'),
+});
+
+const SexCounts = z
+  .object({
+    xx: SexVector.nullable().describe('Counts in XX samples, if reported.'),
+    xy: SexVector.nullable().describe('Counts in XY samples, if reported.'),
+  })
+  .nullable()
+  .describe(
+    'Counts by sex for the same samples as the totals. Null without a split or a complete set of contributing callsets.',
+  );
+
 const Callset = z
   .object({
+    sex_counts: SexCounts,
     ac: z.number().describe('Allele count in this callset.'),
     an: z.number().describe('Allele number in this callset.'),
     af: z.number().nullable().describe('Allele frequency in this callset.'),
@@ -134,17 +158,15 @@ const InSilico = z
   })
   .describe('One in-silico predictor score.');
 
-const ClinVar = z
-  .object({
-    clinical_significance: z
-      .string()
-      .nullable()
-      .describe('ClinVar clinical significance (e.g. Pathogenic, Likely benign).'),
-    review_status: z.string().nullable().describe('ClinVar review status text.'),
-    gold_stars: z.number().nullable().describe('ClinVar 0–4 star review rating.'),
-    clinvar_variation_id: z.string().nullable().describe('ClinVar VariationID.'),
+const Subpopulation = SexVector.omit({ hemizygote_count: true })
+  .extend({
+    id: z.string().describe('Group ID as published by gnomAD.'),
+    set: z
+      .enum(['subcontinental', 'hgdp', '1kg', 'local_ancestry'])
+      .describe('Grouping scheme. Local ancestry counts alleles and has no homozygote count.'),
+    source: z.enum(['exome', 'genome']).describe('Contributing callset.'),
   })
-  .describe('ClinVar significance as gnomAD joins it.');
+  .describe('One finer population in a callset.');
 
 /** The primary transcript's fields mirror the record's consequence fields, which carry the examples. */
 const PrimaryTranscript = z
@@ -201,7 +223,9 @@ const VariantRecordSchema = z
     hemizygote_count: z
       .number()
       .nullable()
-      .describe('Overall hemizygote count (0 off X/Y); null when gnomAD reports none.'),
+      .describe(
+        'Overall hemizygote count (0 off X/Y), null when unreported. Outside pseudoautosomal regions use sex_counts.xy.an as the XY denominator.',
+      ),
     faf95: Faf95.extend({
       source: z
         .enum(['joint', 'exome', 'genome'])
@@ -213,11 +237,13 @@ const VariantRecordSchema = z
       ),
     populations: z
       .array(PopulationFreq)
+      .optional()
       .describe(
         'Per-ancestry counts of each carrying callset — never collapsed to a single global AF.',
       ),
     joint_populations: z
       .array(JointPopulationFreq)
+      .optional()
       .describe("Per-ancestry counts in gnomAD's joint data, over the same samples as an."),
     callsets: z
       .object({ exome: Callset, genome: Callset })
@@ -227,8 +253,57 @@ const VariantRecordSchema = z
     source: z
       .array(z.enum(['exome', 'genome']))
       .describe('Which gnomAD callset(s) carry this variant.'),
-    flags: z.array(z.string()).describe('Quality flags (e.g. lcr, segdup, lc_lof).'),
+    flags: z
+      .array(z.string())
+      .describe(
+        'Quality flags (e.g. lcr, segdup, lc_lof). mnv marks a constituent SNV, see multi_nucleotide_variants.',
+      ),
     qc_status: QcStatus,
+    sex_counts: SexCounts,
+    subpopulations: z
+      .array(Subpopulation)
+      .optional()
+      .describe(
+        'Requested finer groups. Check an for small denominators. These groups overlap the broad ancestry counts.',
+      ),
+    joint_filters: z
+      .array(z.string())
+      .nullable()
+      .describe(
+        'Cross-callset warnings, independent of QC status. Empty when clear, null when unreported.',
+      ),
+    frequency_comparison: z
+      .object({
+        p_value: z.number().nullable().describe('Comparison p-value.'),
+        test: z.string().nullable().describe('Statistical test.'),
+        groups: z.array(z.string()).nullable().describe('Ancestry groups in the comparison.'),
+      })
+      .nullable()
+      .describe('Exome versus genome frequencies, null without a reported statistic.'),
+    multi_nucleotide_variants: z
+      .array(
+        z
+          .object({
+            combined_variant_id: z.string().describe('Combined allele.'),
+            changes_amino_acids: z
+              .boolean()
+              .nullable()
+              .describe('Whether the combination changes amino acids.'),
+            n_individuals: z.number().nullable().describe('Individuals carrying this combination.'),
+            other_constituent_snvs: z.array(z.string()).describe('Partner SNVs.'),
+          })
+          .describe('One combined allele and its partners.'),
+      )
+      .nullable()
+      .describe(
+        'Multi-nucleotide variants containing this SNV. Empty for none, null for unreported analysis.',
+      ),
+    other_build_ids: z
+      .array(z.string())
+      .nullable()
+      .describe(
+        'Mappings to the other build. Empty means no liftover table entry, which cannot establish absence. Null when unavailable.',
+      ),
     coverage: z
       .object({
         exome: VariantTrackCoverage.describe('Exome site coverage; null when unreported.'),
@@ -280,6 +355,10 @@ const VariantRecordSchema = z
     primary_transcript: PrimaryTranscript.nullable().describe(
       "The consequence on the gene's primary transcript: its MANE Select entry, else its canonical entry. Null when the variant has no transcript consequence or lies outside both transcripts (e.g. on CDKN2A's p14ARF exon 1β, which only minor isoforms carry).",
     ),
+    gene_id: z
+      .string()
+      .nullable()
+      .describe('Ensembl gene ID for the reported consequence, if known.'),
     gene_symbol: z
       .string()
       .nullable()
@@ -308,6 +387,8 @@ const VariantRecordSchema = z
 const FailureReason = z
   .enum([
     'invalid_variant_id',
+    'rsid_not_found',
+    'variant_not_normalized',
     'variant_not_found',
     'variant_not_found_other_build',
     'mitochondrial_unsupported',
@@ -335,7 +416,12 @@ const FailedItem = z
       .array(z.string())
       .optional()
       .describe(
-        "Variant IDs to retry with: an ambiguous rsID's chrom-pos-ref-alt IDs, or the IDs a variant_not_found_other_build string lifts over to.",
+        'IDs to retry for an ambiguous rsID, an equivalent spelling or a mapping from the other build.',
+      ),
+    coverage: VariantRecordSchema.shape.coverage
+      .optional()
+      .describe(
+        'Depth at the submitted coordinate on the selected build. Regional values can differ in precision from variant records, including a v4 median. Zero-filled positions may be unmeasured.',
       ),
   })
   .describe('One failed input ID, why it failed, and what to do next.');
@@ -352,20 +438,36 @@ type VariantLookupOutcome =
 
 export const gnomadGetVariant = tool('gnomad_get_variant', {
   title: 'gnomad-genetics-mcp-server: get variant',
-  description: `Fetch the full gnomAD population record for one or more variants: allele count, number, and frequency overall and per genetic-ancestry group, homozygote and hemizygote counts, the filtering allele frequency (faf95) — the value to test against a disease threshold such as ACMG/AMP BA1 or BS1, which raw AF is not — quality flags, each callset's own counts and QC filters, site-level exome and genome read-depth coverage, the most severe consequence with its HGVS and LOFTEE call beside the same on the gene's MANE Select (else canonical) transcript, gnomAD's manual LoF curations, in-silico scores, and joined ClinVar significance. On gnomad_r4 the overall counts and joint_populations read gnomAD's joint exome + genome data; every other dataset, gnomad_r4_non_ukb and the other subsets included, publishes no joint data, so its overall counts sum the callsets carrying the variant, a QC-failed one included, and joint_populations is empty. qc_status follows gnomAD's browser: pass when at least one callset carrying the variant passed QC, filtered when none did — the browser hides these by default — so treat a filtered variant's counts as low-confidence rather than an observed frequency. Accepts up to ${MAX_VARIANT_BATCH} IDs with partial success: every declared reason except incoherent_build is reported per item in failed[], with its recovery hint, without failing the other IDs. A coordinate ID carries no build: an absent one whose string also lifts over from the other build fails as variant_not_found_other_build, with the lifted IDs in candidates, while a string valid on both builds can name a different variant on each, which no not-found path can see — so keep IDs on the dataset's build. variant_not_found means the variant is not in the chosen dataset — pair with gnomad_get_coverage to confirm the position is callable before concluding true absence, or for multi-base coverage targets.\nData source: gnomAD (Broad Institute) — https://gnomad.broadinstitute.org/`,
+  description: `Fetch the full gnomAD population record for one or more variants: allele count, number, and frequency overall and per genetic-ancestry group, homozygote and hemizygote counts, the filtering allele frequency (faf95) — the value to test against a disease threshold such as ACMG/AMP BA1 or BS1, which raw AF is not — quality flags, each callset's own counts and QC filters, site-level exome and genome read-depth coverage, the most severe consequence with its HGVS and LOFTEE call beside the same on the gene's MANE Select (else canonical) transcript, gnomAD's manual LoF curations, in-silico scores, and joined ClinVar significance. On gnomad_r4 the overall counts and joint_populations read gnomAD's joint exome + genome data; every other dataset, gnomad_r4_non_ukb and the other subsets included, publishes no joint data, so its overall counts sum the callsets carrying the variant, a QC-failed one included, and joint_populations is empty. qc_status follows gnomAD's browser: pass when at least one callset carrying the variant passed QC, filtered when none did — the browser hides these by default — so treat a filtered variant's counts as low-confidence rather than an observed frequency. Processes up to ${VARIANT_LOOKUP_LIMIT} distinct IDs in input order with partial success: every declared reason except incoherent_build is reported per item in failed[], with its recovery hint, without failing the other IDs. A coordinate ID carries no build: an absent one whose string also lifts over from the other build fails as variant_not_found_other_build, with the lifted IDs in candidates, while a string valid on both builds can name a different variant on each, which no not-found path can see — so keep IDs on the dataset's build. Retry variant_not_normalized with the stored ID and resolve rsid_not_found with dbSNP or Ensembl. A coordinate miss does not establish absence. Read its coverage or check the exact position with gnomad_get_coverage.\nData source: gnomAD (Broad Institute) — https://gnomad.broadinstitute.org/`,
   annotations: { readOnlyHint: true, openWorldHint: true, idempotentHint: true },
   input: z.object({
     variants: z
       .array(batchVariantIdField)
       .min(1)
-      .max(MAX_VARIANT_BATCH)
-      .describe(`1–${MAX_VARIANT_BATCH} variant IDs to look up.`),
+      .max(VARIANT_INPUT_LIMIT)
+      .describe(
+        `1–${VARIANT_INPUT_LIMIT} IDs. Up to ${VARIANT_LOOKUP_LIMIT} distinct lookups per call, with one outcome per occurrence.`,
+      ),
+    populations: z.boolean().optional().describe('Include broad ancestry rows (default true).'),
+    subpopulations: z
+      .boolean()
+      .optional()
+      .describe('Include finer groups independently of populations (default false).'),
     dataset: datasetField,
     reference_genome: referenceGenomeField,
   }),
   output: z.object({
-    found: z.array(VariantRecordSchema).describe('Variants resolved to a population record.'),
+    found: z
+      .array(
+        VariantRecordSchema.extend({ gene_flags: geneFlagsField }).describe(
+          'Population record with gene warnings.',
+        ),
+      )
+      .describe('Variants resolved to a population record.'),
     failed: z.array(FailedItem).describe('Per-item failures, in input order.'),
+    deferred: z
+      .array(z.string())
+      .describe('Unprocessed IDs as supplied, in order. Pass as variants on the next call.'),
     dataset: z.string().describe('Effective gnomAD dataset used for the batch.'),
     reference_genome: z.string().describe('Effective reference build used for the batch.'),
   }),
@@ -374,7 +476,7 @@ export const gnomadGetVariant = tool('gnomad_get_variant', {
       .string()
       .optional()
       .describe(
-        "Set when ClinVar annotation was unavailable for a record, and on a subset whose records' faf95 is null, naming the parent release to read it from.",
+        "Deferrals, omitted ancestry, joint or MNV warnings, unavailable ClinVar or liftover data, and the parent release for a subset whose records' faf95 is null.",
       ),
   },
   enrichmentTrailer: { notice: { render: escapeMarkdownInline } },
@@ -395,25 +497,38 @@ export const gnomadGetVariant = tool('gnomad_get_variant', {
         'Use chrom-pos-ref-alt with chromosome 1–22, X, or Y (optional chr prefix); a positive position; A/C/G/T alleles; or an rsID.',
     },
     {
+      reason: 'rsid_not_found',
+      code: JsonRpcErrorCode.NotFound,
+      when: 'No variant matched this rsID in the selected dataset.',
+      recovery:
+        'A missing rsID does not establish absence. dbSNP may have merged it or added it after this release. Resolve the rsID with dbSNP or Ensembl and retry with a chrom-pos-ref-alt ID on the dataset’s build.',
+    },
+    {
+      reason: 'variant_not_normalized',
+      code: JsonRpcErrorCode.NotFound,
+      when: 'A regional record matches the allele under a different spelling.',
+      recovery: 'gnomAD stores this allele under an ID in candidates. Retry with that ID.',
+    },
+    {
       reason: 'variant_not_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'A well-formed ID is absent from the dataset with no liftover candidate: rsIDs are never lifted, and a liftover lookup that fails or runs out of time leaves this reason.',
+      when: 'No exact coordinate hit or verified candidate. An optional lookup may have failed or run out of time.',
       recovery:
-        "A coordinate ID carries no build, so confirm it is on the dataset's reference build, then run gnomad_get_coverage to check the position is callable before concluding true absence.",
+        "A coordinate ID carries no build, so confirm it is on the dataset's reference build, check the allele spelling, then run gnomad_get_coverage at the position before interpreting a missing record.",
     },
     {
       reason: 'variant_not_found_other_build',
       code: JsonRpcErrorCode.NotFound,
       when: 'A coordinate ID is absent from the dataset and, read as an ID on the other build, lifts over to the IDs in candidates.',
       recovery:
-        'This ID is absent from the dataset, and the same string also resolves on the other reference build. If the ID was written for that build, retry with a candidate. If it was not, treat it as absent and run gnomad_get_coverage to check the position is callable.',
+        'This ID is absent from the dataset, and the same string also resolves on the other reference build. If the ID was written for that build, retry with a candidate. Otherwise verify the allele spelling and run gnomad_get_coverage at the submitted position before interpreting the miss.',
     },
     {
       reason: 'mitochondrial_unsupported',
       code: JsonRpcErrorCode.ValidationError,
       when: 'A variant ID names the mitochondrial chromosome (M, MT, or chrM).',
       recovery:
-        'Mitochondrial variants are outside this server; look them up in the gnomAD browser at https://gnomad.broadinstitute.org/. IDs on chromosomes 1–22, X, and Y are served.',
+        'Use gnomad_get_mitochondrial_variants for mitochondrial variants. This lookup serves chromosomes 1–22, X, and Y.',
       thrownBy: 'service',
     },
     {
@@ -491,7 +606,7 @@ export const gnomadGetVariant = tool('gnomad_get_variant', {
       ...(candidates?.length ? { candidates } : {}),
     });
 
-    // Dispatch every ID concurrently; GnomadService's maxConcurrency semaphore
+    // Dispatch distinct IDs concurrently; GnomadService's maxConcurrency semaphore
     // (GNOMAD_MAX_CONCURRENCY, default 2) — acquired per upstream GraphQL call —
     // bounds the actual fan-out, so this stays polite without a serial loop.
     // Promise.all preserves input order in its result array regardless of
@@ -503,26 +618,26 @@ export const gnomadGetVariant = tool('gnomad_get_variant', {
     // time for the batch gives every upstream request the same
     // deadline, however long the item queued behind the concurrency cap.
     const startedAt = Date.now();
+    const { ids, items, deferred } = selectVariantBatch(
+      input.variants,
+      (value) => normalizeVariantIdentifier(value)?.canonical ?? null,
+    );
     const outcomes = await Promise.all(
-      input.variants.map(async (variantId): Promise<VariantLookupOutcome> => {
-        const normalized = normalizeVariantIdentifier(variantId);
-        if (!normalized) {
-          return {
-            ok: false,
-            failure: failure(
-              variantId,
-              'invalid_variant_id',
-              'Malformed ID. Expected chrom-pos-ref-alt (e.g. 1-55051215-G-GA) with ACGT alleles, or an rsID (e.g. rs11591147).',
-            ),
-          };
-        }
+      ids.map(async (variantId): Promise<VariantLookupOutcome> => {
         try {
-          const record = await svc.getVariant(normalized.canonical, dsCtx, ctx, { startedAt });
-          if (record) return { ok: true, record };
+          const record = await svc.getVariant(variantId, dsCtx, ctx, {
+            startedAt,
+            ...(input.subpopulations ? { subpopulations: true } : {}),
+          });
+          if (record) {
+            if (input.populations !== false) return { ok: true, record };
+            const { populations: _groups, joint_populations: _joint, ...compact } = record;
+            return { ok: true, record: compact };
+          }
           return {
             ok: false,
             failure: failure(variantId, 'variant_not_found', `Not found in ${dsCtx.dataset}.`),
-            absentId: normalized.canonical,
+            absentId: variantId,
           };
         } catch (err) {
           if (ctx.signal.aborted || !(err instanceof McpError)) throw err;
@@ -542,46 +657,79 @@ export const gnomadGetVariant = tool('gnomad_get_variant', {
       }),
     );
 
-    // An absent ID's string may also name a variant on the other build.
-    // Best-effort liftover requests (one per 25 absent IDs), under the batch's
-    // deadline, turn each that lifts into variant_not_found_other_build; the
-    // service skips rsIDs, so a batch with no absent coordinate ID sends none.
     const absentIds = outcomes.flatMap((outcome) =>
       !outcome.ok && outcome.absentId ? [outcome.absentId] : [],
     );
-    const lifted = absentIds.length
-      ? await svc.liftoverCandidates(absentIds, dsCtx, ctx, { startedAt })
-      : new Map<string, string[]>();
+    const geneIds = new Set(
+      outcomes.flatMap((outcome) =>
+        outcome.ok && outcome.record.gene_id ? [outcome.record.gene_id] : [],
+      ),
+    );
+    const [misses, flags] = await Promise.all([
+      absentVariants(svc, absentIds, dsCtx, ctx, startedAt),
+      lookupGeneFlags(
+        svc,
+        [...geneIds],
+        dsCtx.reference_genome,
+        ctx,
+        startedAt + UPSTREAM_CALL_BUDGET_MS,
+      ),
+    ]);
 
-    const found: z.infer<typeof VariantRecordSchema>[] = [];
+    const found: (z.infer<typeof VariantRecordSchema> & { gene_flags: string[] | null })[] = [];
     const failed: z.infer<typeof FailedItem>[] = [];
-    for (const outcome of outcomes) {
-      if (outcome.ok) {
-        found.push(outcome.record);
+    for (const { variant, index } of items) {
+      if (index === null) {
+        failed.push(
+          failure(
+            variant,
+            'invalid_variant_id',
+            'Malformed ID. Expected chrom-pos-ref-alt (e.g. 1-55051215-G-GA) with ACGT alleles, or an rsID (e.g. rs11591147).',
+          ),
+        );
         continue;
       }
-      const candidates = outcome.absentId ? lifted.get(outcome.absentId) : undefined;
-      failed.push(
-        candidates
-          ? failure(
-              outcome.failure.variant,
-              'variant_not_found_other_build',
-              `Not found in ${dsCtx.dataset}. Read as an ID on the other reference build, the same string lifts over to the ${dsCtx.reference_genome} ${candidates.length === 1 ? 'ID' : 'IDs'} in candidates.`,
-              candidates,
-            )
-          : outcome.failure,
-      );
+      const outcome = outcomes[index];
+      if (!outcome) throw internalError('Missing outcome for a selected variant.');
+      if (outcome.ok) {
+        const record = outcome.record;
+        found.push({
+          ...record,
+          gene_flags: record.gene_id ? (flags.get(record.gene_id) ?? null) : null,
+        });
+        continue;
+      }
+      const miss = outcome.absentId ? misses.get(outcome.absentId) : undefined;
+      if (!miss) {
+        failed.push({ ...outcome.failure, variant });
+        continue;
+      }
+      const { reason, candidates, coverage } = miss;
+      let message = outcome.failure.error;
+      if (reason === 'variant_not_normalized')
+        message = 'gnomAD lists this allele under a different coordinate ID.';
+      if (reason === 'variant_not_found_other_build')
+        message = `Not found in ${dsCtx.dataset}. Read as an ID on the other reference build, the same string lifts over to the ${dsCtx.reference_genome} ${candidates?.length === 1 ? 'ID' : 'IDs'} in candidates.`;
+      const entry = failure(variant, reason, message, candidates);
+      failed.push(coverage ? { ...entry, coverage, recovery: depthRecovery(reason) } : entry);
     }
 
     ctx.log.info('gnomad_get_variant resolved', {
       dataset: dsCtx.dataset,
       requested: input.variants.length,
+      deferred: deferred.length,
       found: found.length,
       failed: failed.length,
     });
 
     // ctx.enrich.notice is last-wins, so every part is collected and written once.
     const notices: string[] = [];
+    for (const geneId of geneIds) {
+      const warning = geneFlagNotice(flags.get(geneId) ?? null);
+      if (warning) notices.push(`${geneId}: ${warning}`);
+    }
+    if (deferred.length) notices.push(deferredNotice(deferred));
+    if (input.populations === false) notices.push('Ancestry rows were not requested.');
     const fafParent = recordFafParent(dsCtx);
     if (fafParent && found.length) {
       notices.push(
@@ -594,8 +742,28 @@ export const gnomadGetVariant = tool('gnomad_get_variant', {
         `ClinVar annotation was unavailable for: ${unavailable.map((record) => record.variant_id).join(', ')}. Population data is complete.`,
       );
     }
+    for (const v of new Map(found.map((v) => [v.variant_id, v])).values()) {
+      const warnings: string[] = [];
+      if (v.joint_filters?.includes('discrepant_frequencies'))
+        warnings.push('exome and genome frequencies disagree');
+      if (v.joint_filters?.includes('not_called_in_exomes')) warnings.push('not called in exomes');
+      if (v.joint_filters?.includes('not_called_in_genomes'))
+        warnings.push('not called in genomes');
+      if (v.multi_nucleotide_variants?.some((row) => row.changes_amino_acids))
+        warnings.push(
+          'the combined allele changes amino acids, so individual HGVS and consequence may differ for its carriers',
+        );
+      if (v.other_build_ids === null) warnings.push('liftover unavailable');
+      if (warnings.length) notices.push(`${v.variant_id}: ${warnings.join('; ')}.`);
+    }
     if (notices.length) ctx.enrich.notice(notices.join(' '));
-    return { found, failed, dataset: dsCtx.dataset, reference_genome: dsCtx.reference_genome };
+    return {
+      found,
+      failed,
+      deferred,
+      dataset: dsCtx.dataset,
+      reference_genome: dsCtx.reference_genome,
+    };
   },
 
   format: (result) => {
@@ -625,6 +793,21 @@ export const gnomadGetVariant = tool('gnomad_get_variant', {
         ? `**Site coverage (${name}):** mean ${covNum(track.mean_depth)} | median ${covNum(track.median_depth)} | frac ≥1×=${covNum(track.fraction_over_1)} 5×=${covNum(track.fraction_over_5)} 10×=${covNum(track.fraction_over_10)} 15×=${covNum(track.fraction_over_15)} 20×=${covNum(track.fraction_over_20)} 25×=${covNum(track.fraction_over_25)} 30×=${covNum(track.fraction_over_30)} 50×=${covNum(track.fraction_over_50)} 100×=${covNum(track.fraction_over_100)}`
         : `**Site coverage (${name}):** Not available`;
     const lines: string[] = [`**Dataset:** ${result.dataset} (${result.reference_genome})`];
+    const list = (values: string[] | null) =>
+      values === null ? 'not reported' : values.map(escapeMarkdownInline).join(', ') || 'none';
+    const split = (source: string, counts: z.infer<typeof SexCounts>) => {
+      if (!counts) return;
+      for (const [label, row] of [
+        ['XX', counts.xx],
+        ['XY', counts.xy],
+      ] as const) {
+        lines.push(
+          row
+            ? `- ${source} ${label}: AC ${covNum(row.ac)} / AN ${covNum(row.an)} | AF ${af(row.af)} | hom ${covNum(row.homozygote_count)} | hemi ${covNum(row.hemizygote_count)}`
+            : `- ${source} ${label}: not reported`,
+        );
+      }
+    };
     for (const v of result.found) {
       lines.push(
         '',
@@ -633,6 +816,7 @@ export const gnomadGetVariant = tool('gnomad_get_variant', {
       lines.push(`**Dataset:** ${v.dataset} | **Build:** ${v.reference_genome}`);
       lines.push(
         `**Gene:** ${escapeMarkdownInline(v.gene_symbol ?? 'Not available')} | **Consequence:** ${escapeMarkdownInline(v.consequence ?? 'Not available')}`,
+        geneFlagsText(v.gene_flags),
       );
       lines.push(
         `**Overall:** AC ${v.ac} / AN ${v.an} | AF ${af(v.af)} | hom ${v.homozygote_count}${v.hemizygote_count != null ? ` | hemi ${v.hemizygote_count}` : ''}`,
@@ -663,6 +847,26 @@ export const gnomadGetVariant = tool('gnomad_get_variant', {
         }
       }
       lines.push(`**QC status:** ${v.qc_status}`);
+      lines.push(
+        `**Gene ID:** ${escapeMarkdownInline(v.gene_id ?? 'not reported')} | **Other build IDs:** ${v.other_build_ids === null ? 'unavailable' : list(v.other_build_ids)}`,
+      );
+      lines.push(`**Joint filters:** ${list(v.joint_filters)}`);
+      const comparison = v.frequency_comparison;
+      if (comparison)
+        lines.push(
+          `**Frequency comparison:** ${escapeMarkdownInline(comparison.test ?? 'not reported')} | p ${covNum(comparison.p_value)} | groups ${list(comparison.groups)}`,
+        );
+      if (v.multi_nucleotide_variants) {
+        lines.push(
+          `**Multi-nucleotide variants:** ${v.multi_nucleotide_variants.length || 'none'}`,
+        );
+        for (const mnv of v.multi_nucleotide_variants) {
+          lines.push(
+            `- ${escapeMarkdownInline(mnv.combined_variant_id)} | partners ${list(mnv.other_constituent_snvs)} | changes amino acids ${mnv.changes_amino_acids ?? 'unknown'} | individuals ${covNum(mnv.n_individuals)}`,
+          );
+        }
+      }
+      split('overall', v.sex_counts);
       for (const name of ['exome', 'genome'] as const) {
         const callset = v.callsets[name];
         if (callset) {
@@ -670,21 +874,30 @@ export const gnomadGetVariant = tool('gnomad_get_variant', {
             ? ` | FAF95 ${callset.faf95.value}${callset.faf95.group != null ? ` (${escapeMarkdownInline(callset.faf95.group)})` : ''}`
             : '';
           lines.push(`${group(name, callset)} | filters ${qcFilters(callset.filters)}${faf}`);
+          split(name, callset.sex_counts);
         }
       }
       lines.push(
         formatCoverage('exome', v.coverage.exome),
         formatCoverage('genome', v.coverage.genome),
       );
-      if (v.populations.length) {
+      if (v.populations?.length) {
         lines.push('**Per-ancestry:**');
         for (const p of v.populations) {
           lines.push(group(`${escapeMarkdownInline(p.id)} (${p.source})`, p));
         }
       }
-      if (v.joint_populations.length) {
+      if (v.joint_populations?.length) {
         lines.push('**Joint per-ancestry (exomes + genomes):**');
         for (const p of v.joint_populations) lines.push(group(escapeMarkdownInline(p.id), p));
+      }
+      if (v.subpopulations) {
+        lines.push(`**Subpopulations:** ${v.subpopulations.length || 'none'}`);
+        for (const row of v.subpopulations) {
+          lines.push(
+            `- ${escapeMarkdownInline(row.id)} (${escapeMarkdownInline(row.set)}, ${row.source}): AC ${covNum(row.ac)} / AN ${covNum(row.an)} | AF ${af(row.af)} | hom ${covNum(row.homozygote_count)}`,
+          );
+        }
       }
       if (v.in_silico.length) {
         lines.push(
@@ -693,7 +906,7 @@ export const gnomadGetVariant = tool('gnomad_get_variant', {
       }
       if (v.clinvar) {
         lines.push(
-          `**ClinVar:** ${escapeMarkdownInline(v.clinvar.clinical_significance ?? 'Not available')} | stars ${v.clinvar.gold_stars ?? 'Not available'} | review ${escapeMarkdownInline(v.clinvar.review_status ?? 'Not available')} | VariationID ${escapeMarkdownInline(v.clinvar.clinvar_variation_id ?? 'Not available')}`,
+          `**ClinVar:** ${escapeMarkdownInline(v.clinvar.clinical_significance ?? 'Not available')} | stars ${v.clinvar.gold_stars ?? 'Not available'} | review ${escapeMarkdownInline(v.clinvar.review_status ?? 'Not available')} | VariationID ${escapeMarkdownInline(v.clinvar.clinvar_variation_id ?? 'Not available')} | last evaluated ${escapeMarkdownInline(v.clinvar.last_evaluated ?? 'not reported')} | release ${escapeMarkdownInline(v.clinvar.release_date ?? 'not reported')}`,
         );
       } else {
         lines.push(
@@ -710,8 +923,19 @@ export const gnomadGetVariant = tool('gnomad_get_variant', {
           `- **${escapeMarkdownInline(f.variant)}:** ${escapeMarkdownInline(f.error)}${f.candidates?.length ? ` Candidates: ${f.candidates.map(escapeMarkdownInline).join(', ')}` : ''} (reason ${f.reason})`,
           `  - Recovery: ${escapeMarkdownInline(f.recovery)}`,
         );
+        if (f.coverage)
+          lines.push(
+            formatCoverage('exome', f.coverage.exome),
+            formatCoverage('genome', f.coverage.genome),
+          );
       }
     }
+    if (result.deferred.length)
+      lines.push(
+        '',
+        '### Deferred',
+        ...result.deferred.map((id) => `- ${escapeMarkdownInline(id)}`),
+      );
     return [{ type: 'text', text: lines.join('\n') }];
   },
 });

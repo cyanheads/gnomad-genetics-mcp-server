@@ -16,7 +16,12 @@ import { isClampLimitsEnabled } from '@/config/server-config.js';
 export interface CountLimit {
   cap: number;
   default: number;
-  tool: 'gnomad_dataframe_query' | 'gnomad_list_gene_variants' | 'gnomad_search_clinvar';
+  tool:
+    | 'gnomad_dataframe_query'
+    | 'gnomad_list_gene_variants'
+    | 'gnomad_search_clinvar'
+    | 'gnomad_list_structural_variants'
+    | 'gnomad_get_mitochondrial_variants';
 }
 
 const WHOLE_NUMBER = 'Send limit as a whole number, such as 25.';

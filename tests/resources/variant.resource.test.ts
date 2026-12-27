@@ -29,6 +29,12 @@ afterEach(() => {
 function record(variantId: string): VariantRecord {
   return {
     variant_id: variantId,
+    gene_id: null,
+    sex_counts: null,
+    joint_filters: null,
+    frequency_comparison: null,
+    multi_nucleotide_variants: null,
+    other_build_ids: null,
     rsids: [],
     reference_genome: 'GRCh38',
     dataset: 'gnomad_r4',
@@ -48,6 +54,7 @@ function record(variantId: string): VariantRecord {
         homozygote_count: 0,
         hemizygote_count: null,
         filters: [],
+        sex_counts: null,
         faf95: null,
       },
       genome: null,
@@ -153,6 +160,7 @@ describe('gnomad://variant resource', () => {
         ({ dataset: 'gnomad_r4', parent: 'gnomad_r4', reference_genome: 'GRCh38' }) as const,
       getVariant: vi.fn(async () => null),
       liftoverCandidates: vi.fn(async () => new Map<string, string[]>()),
+      graphql: vi.fn(async () => ({ region: null })),
     };
     vi.spyOn(serviceModule, 'getGnomadService').mockReturnValue(fake as never);
 
@@ -178,6 +186,7 @@ describe('gnomad://variant resource', () => {
         ({ dataset: 'gnomad_r2_1', parent: 'gnomad_r2_1', reference_genome: 'GRCh37' }) as const,
       getVariant,
       liftoverCandidates,
+      graphql: vi.fn(async () => ({ region: null })),
     };
     vi.spyOn(serviceModule, 'getGnomadService').mockReturnValue(fake as never);
 
@@ -291,8 +300,8 @@ describe('gnomad://variant resource — through the real service (wire)', () => 
       expect(error.message).toContain('1-1-A-T');
       expect(error.message).toContain('gnomad_r4');
       expect(error.data.recovery?.hint).toBe(declared?.recovery);
-      // The variant lookup, then one liftover request for the absent ID.
-      expect(fetch).toHaveBeenCalledTimes(2);
+      // Primary lookup, liftover and position coverage.
+      expect(fetch).toHaveBeenCalledTimes(3);
     },
   );
 
@@ -333,13 +342,28 @@ describe('gnomad://variant resource — through the real service (wire)', () => 
     expect(error.data.recovery?.hint).toBe(declared?.recovery);
     expect(error.message).not.toMatch(/wrong|mismatch|incorrect/i);
     expect(sent.map((request) => request.variables)).toEqual([
-      { variantId: '1-55039974-G-T', dataset: 'gnomad_r2_1', referenceGenome: 'GRCh37' },
+      {
+        subpopulations: false,
+        variantId: '1-55039974-G-T',
+        dataset: 'gnomad_r2_1',
+        referenceGenome: 'GRCh37',
+      },
       { v0: '1-55039974-G-T', referenceGenome: 'GRCh38' },
+      {
+        chrom: '1',
+        pos: 55039974,
+        start: 55039774,
+        stop: 55039974,
+        dataset: 'gnomad_r2_1',
+        variantDataset: 'gnomad_r2_1',
+        referenceGenome: 'GRCh37',
+        lookForAlleles: false,
+      },
     ]);
   });
 
   // https://github.com/cyanheads/gnomad-genetics-mcp-server/issues/58
-  it('fails an absent rsID with variant_not_found and never sends it to liftover', async () => {
+  it('fails an absent rsID with rsid_not_found and never sends it to liftover', async () => {
     const fetch = vi
       .spyOn(globalThis, 'fetch')
       .mockImplementation(async () =>
@@ -349,7 +373,7 @@ describe('gnomad://variant resource — through the real service (wire)', () => 
 
     const error = await read('gnomad://variant/gnomad_r4/rs999999999999');
 
-    expect(error).toMatchObject({ data: { reason: 'variant_not_found' } });
+    expect(error).toMatchObject({ data: { reason: 'rsid_not_found' } });
     expect(fetch).toHaveBeenCalledOnce();
   });
 
@@ -489,7 +513,7 @@ describe('gnomad://variant resource — through the real service (wire)', () => 
     const record = await readRecord(`gnomad://variant/gnomad_r4/${variantId}`);
 
     expect(record).toMatchObject({ variant_id: '1-55039974-G-T', dataset: 'gnomad_r4' });
-    expect(sent[0]).toEqual(variables);
+    expect(sent[0]).toEqual({ ...variables, subpopulations: false });
   });
 
   // https://github.com/cyanheads/gnomad-genetics-mcp-server/issues/68
@@ -511,6 +535,7 @@ describe('gnomad://variant resource — through the real service (wire)', () => 
     });
 
     expect(sent[0]).toEqual({
+      subpopulations: false,
       variantId: '1-55039974-G-T',
       dataset: 'gnomad_r4_non_ukb',
       referenceGenome: 'GRCh38',

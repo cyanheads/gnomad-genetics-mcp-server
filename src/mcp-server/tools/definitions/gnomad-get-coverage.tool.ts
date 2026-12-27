@@ -10,7 +10,14 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
+import {
+  geneFlagNotice,
+  geneFlagsField,
+  geneFlagsText,
+  suggestOnGeneMiss,
+} from '@/services/gnomad/gene-annotations.js';
 import { getGnomadService } from '@/services/gnomad/gnomad-service.js';
+import { UPSTREAM_CALL_BUDGET_MS } from '@/services/upstream-deadline.js';
 import {
   datasetField,
   normalizedRegion,
@@ -114,6 +121,7 @@ export const gnomadGetCoverage = tool('gnomad_get_coverage', {
     target_kind: z
       .enum(['gene', 'transcript', 'region'])
       .describe('Which target type was queried.'),
+    gene_flags: geneFlagsField,
     summaries: z
       .array(CoverageSummarySchema)
       .describe('Per-track coverage summaries (exome and/or genome).'),
@@ -240,7 +248,15 @@ export const gnomadGetCoverage = tool('gnomad_get_coverage', {
       ctx,
     );
 
-    let summaries = await svc.getCoverage(target, dsCtx, ctx);
+    const deadline = Date.now() + UPSTREAM_CALL_BUDGET_MS;
+    let flags: string[] | null = null;
+    let summaries = await svc
+      .getCoverage(target, dsCtx, ctx, (value) => {
+        flags = value;
+      })
+      .catch((error: unknown) =>
+        suggestOnGeneMiss(error, svc, target.value, dsCtx.reference_genome, ctx, deadline),
+      );
     if (input.coverage_source) {
       summaries = summaries.filter((s) => s.source === input.coverage_source);
     }
@@ -254,6 +270,8 @@ export const gnomadGetCoverage = tool('gnomad_get_coverage', {
     } as const;
     const requested = input.coverage_source ? [input.coverage_source] : supported[coverageDataset];
     const notices: string[] = [];
+    const warning = flags && geneFlagNotice(flags);
+    if (warning) notices.push(warning);
     if (coverageDataset !== dsCtx.dataset) {
       notices.push(
         `gnomAD publishes no coverage for subsets: these figures are ${coverageDataset}'s, over all of its samples, not ${dsCtx.dataset}'s alone.`,
@@ -289,6 +307,7 @@ export const gnomadGetCoverage = tool('gnomad_get_coverage', {
     return {
       target: target.value,
       target_kind: target.kind,
+      gene_flags: flags,
       summaries,
       dataset: dsCtx.dataset,
       coverage_dataset: coverageDataset,
@@ -297,10 +316,11 @@ export const gnomadGetCoverage = tool('gnomad_get_coverage', {
   },
 
   format: (result) => {
-    const pct = (v: number | null) => (v != null ? `${(v * 100).toFixed(1)}%` : 'Not available');
-    const num = (v: number | null) => (v != null ? v.toFixed(1) : 'Not available');
+    const num = (v: number | null) => (v != null ? String(v) : 'Not available');
+
     const lines = [
       `**Coverage — ${result.target_kind}:** ${escapeMarkdownInline(result.target)}`,
+      geneFlagsText(result.gene_flags),
       `**Dataset:** ${result.dataset} (${result.reference_genome})${result.coverage_dataset === result.dataset ? '' : ` | **Coverage dataset:** ${result.coverage_dataset}`}`,
     ];
     for (const s of result.summaries) {
@@ -313,7 +333,7 @@ export const gnomadGetCoverage = tool('gnomad_get_coverage', {
       );
       lines.push(`**Mean depth:** ${num(s.mean_depth)} | **Median depth:** ${num(s.median_depth)}`);
       lines.push(
-        `**Frac ≥:** 1×=${pct(s.fraction_over_1)} 5×=${pct(s.fraction_over_5)} 10×=${pct(s.fraction_over_10)} 15×=${pct(s.fraction_over_15)} 20×=${pct(s.fraction_over_20)} 25×=${pct(s.fraction_over_25)} 30×=${pct(s.fraction_over_30)} 50×=${pct(s.fraction_over_50)} 100×=${pct(s.fraction_over_100)}`,
+        `**Frac ≥:** 1×=${num(s.fraction_over_1)} 5×=${num(s.fraction_over_5)} 10×=${num(s.fraction_over_10)} 15×=${num(s.fraction_over_15)} 20×=${num(s.fraction_over_20)} 25×=${num(s.fraction_over_25)} 30×=${num(s.fraction_over_30)} 50×=${num(s.fraction_over_50)} 100×=${num(s.fraction_over_100)}`,
       );
     }
     if (result.summaries.length === 0) lines.push('', '_No coverage data available._');

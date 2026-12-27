@@ -12,8 +12,16 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
+import {
+  geneFlagNotice,
+  geneFlagsField,
+  geneFlagsText,
+  throwGeneNotFound,
+} from '@/services/gnomad/gene-annotations.js';
 import { getGnomadService, parentOf } from '@/services/gnomad/gnomad-service.js';
+import { regionalConstraint } from '@/services/gnomad/regional-constraint.js';
 import type { ParentDataset } from '@/services/gnomad/types.js';
+import { UPSTREAM_CALL_BUDGET_MS } from '@/services/upstream-deadline.js';
 import { datasetField, geneField, referenceGenomeField } from '../shared-schemas.js';
 
 /** The note format() adds where a parent release's constraint differs from what its name suggests. */
@@ -78,7 +86,7 @@ const RnaMitochondrialConstraint = z
 export const gnomadGetGeneConstraint = tool('gnomad_get_gene_constraint', {
   title: 'gnomad-genetics-mcp-server: get gene constraint',
   description:
-    'Fetch gnomAD loss-of-function constraint for a gene — pLI, LOEUF (oe_lof_upper, the headline metric) with its lower bound and the LOEUF percentile, observed/expected ratios for LoF, missense, and synonymous variation with the missense and synonymous intervals, the observed and expected counts, and the three Z-scores. This is the orthogonal axis to allele frequency: a loss-of-function variant matters far more in a gene intolerant to being broken. Accepts an HGNC symbol (PCSK9) or an Ensembl gene ID (ENSG00000169174). gnomAD recommends LOEUF < 0.45 to call a gene LoF-intolerant on v4.1.2 and LOEUF < 0.35 on v2.1.1; on exac, pLI is the intolerance measure: ExAC publishes only pLI, the Z-scores, and observed/expected counts, so every other metric is null there and constraint_flags is empty. A mitochondrial gene (MT-CO1, MT-TL1) carries gnomAD’s mitochondrial constraint in mitochondrial_constraint instead of nuclear metrics. Many genes lack some metrics upstream; those fields are null, never fabricated.\nData source: gnomAD (Broad Institute) — https://gnomad.broadinstitute.org/',
+    'Fetch gnomAD loss-of-function constraint for a gene — pLI, LOEUF (oe_lof_upper, the headline metric) with its lower bound and the LOEUF percentile, observed/expected ratios for LoF, missense, and synonymous variation with the missense and synonymous intervals, the observed and expected counts, and the three Z-scores. Reports the browser’s preferred transcript for nuclear constraint. Do not assume the same metrics apply to another isoform. Accepts an HGNC symbol (PCSK9) or an Ensembl gene ID (ENSG00000169174). gnomAD recommends LOEUF < 0.45 to call a gene LoF-intolerant on v4.1.2 and LOEUF < 0.35 on v2.1.1; on exac, pLI is the intolerance measure: ExAC publishes only pLI, the Z-scores, and observed/expected counts, so every other metric is null there and constraint_flags is empty. A mitochondrial gene (MT-CO1, MT-TL1) carries gnomAD’s mitochondrial constraint in mitochondrial_constraint instead of nuclear metrics. Many genes lack some metrics upstream; those fields are null, never fabricated.\nData source: gnomAD (Broad Institute) — https://gnomad.broadinstitute.org/',
   annotations: { readOnlyHint: true, openWorldHint: true, idempotentHint: true },
   input: z.object({
     gene: geneField,
@@ -87,6 +95,18 @@ export const gnomadGetGeneConstraint = tool('gnomad_get_gene_constraint', {
   }),
   output: z.object({
     gene_id: z.string().describe('Ensembl gene ID resolved for the gene.'),
+    gene_flags: geneFlagsField,
+    transcript_id: z
+      .string()
+      .nullable()
+      .describe('Preferred transcript ID on this build, null without nuclear metrics or an ID.'),
+    transcript_type: z
+      .enum(['mane_select', 'canonical'])
+      .nullable()
+      .describe(
+        'MANE Select when available, otherwise Ensembl canonical. Null without a transcript ID.',
+      ),
+    regional_missense_constraint: regionalConstraint,
     symbol: z.string().describe('HGNC gene symbol.'),
     dataset: z.string().describe('Effective gnomAD dataset.'),
     reference_genome: z.string().describe('Effective reference build.'),
@@ -169,9 +189,12 @@ export const gnomadGetGeneConstraint = tool('gnomad_get_gene_constraint', {
         'gnomAD’s mitochondrial gene constraint, from 56,434 gnomAD v4.1 genomes; null for a nuclear gene. kind protein carries stop-gain (lof; splice variants do not apply in mtDNA), missense (mis), and synonymous (syn) sets, kind rna one set over all SNVs. Observed and expected are sums of maximum heteroplasmy over every possible SNV, not variant counts, and the intervals come from a beta distribution, so the nuclear LOEUF thresholds do not apply; gnomAD reads the upper bound (OEUF) as the conservative measure, lower meaning stronger selection. The same table on every dataset, exac included.',
       ),
   }),
+  enrichment: { notice: z.string().optional().describe('Explanation of gene warnings.') },
+  enrichmentTrailer: { notice: { render: escapeMarkdownInline } },
   errors: [
     {
       reason: 'gene_not_found',
+      thrownBy: 'service',
       code: JsonRpcErrorCode.NotFound,
       when: 'No gene matched the symbol or Ensembl ID in this build.',
       recovery:
@@ -237,14 +260,13 @@ export const gnomadGetGeneConstraint = tool('gnomad_get_gene_constraint', {
   async handler(input, ctx) {
     const svc = getGnomadService();
     const dsCtx = svc.resolveDatasetContext(input.dataset, input.reference_genome);
+    const deadline = Date.now() + UPSTREAM_CALL_BUDGET_MS;
     const constraint = await svc.getGeneConstraint(input.gene, dsCtx, ctx);
     if (!constraint) {
-      throw ctx.fail(
-        'gene_not_found',
-        `Gene "${input.gene}" not found in ${dsCtx.reference_genome}.`,
-        { gene: input.gene },
-      );
+      return throwGeneNotFound(svc, input.gene, dsCtx.reference_genome, ctx, deadline);
     }
+    const warning = constraint.gene_flags && geneFlagNotice(constraint.gene_flags);
+    if (warning) ctx.enrich.notice(warning);
     ctx.log.info('gnomad_get_gene_constraint resolved', {
       gene: constraint.symbol,
       dataset: dsCtx.dataset,
@@ -263,6 +285,8 @@ export const gnomadGetGeneConstraint = tool('gnomad_get_gene_constraint', {
       `**Gene:** ${escapeMarkdownInline(result.symbol)} (${escapeMarkdownInline(result.gene_id)})`,
       `**Dataset:** ${result.dataset} (${result.reference_genome})`,
       `**Constraint release:** ${result.constraint_release}${notes.length ? ` (${notes.join('; ')})` : ''}`,
+      geneFlagsText(result.gene_flags),
+      `**Preferred transcript:** ${escapeMarkdownInline(result.transcript_id ?? 'Not available')} (${result.transcript_type ?? 'Not available'})`,
       `**pLI:** ${num(result.pli)} | **LOEUF (oe_lof_upper):** ${num(result.oe_lof_upper)} [${num(result.oe_lof_lower)}–${num(result.oe_lof_upper)}] | **LOEUF percentile:** ${num(result.oe_lof_percentile)} | **oe_lof (point estimate):** ${num(result.oe_lof)}`,
       `**oe_mis:** ${num(result.oe_mis)} [${num(result.oe_mis_lower)}–${num(result.oe_mis_upper)}] | **oe_syn:** ${num(result.oe_syn)} [${num(result.oe_syn_lower)}–${num(result.oe_syn_upper)}]`,
       `**Z-scores:** LoF ${num(result.lof_z)} | mis ${num(result.mis_z)} | syn ${num(result.syn_z)}`,
@@ -271,6 +295,16 @@ export const gnomadGetGeneConstraint = tool('gnomad_get_gene_constraint', {
       `**Synonymous obs/exp:** ${num(result.obs_syn)} / ${num(result.exp_syn)}`,
       `**Constraint flags:** ${result.constraint_flags.length ? result.constraint_flags.map(escapeMarkdownInline).join(', ') : 'none'}`,
     ];
+    const regional = result.regional_missense_constraint;
+    if (regional) {
+      lines.push(
+        `**Regional missense constraint (GRCh37):** passed_qc=${regional.passed_qc ?? 'unknown'}, has_no_rmc_evidence=${regional.has_no_rmc_evidence ?? 'unknown'}, regions=${regional.regions?.length ?? 'unknown'}`,
+      );
+      for (const row of regional.regions ?? [])
+        lines.push(
+          `- ${num(row.start)}–${num(row.stop)} (${escapeMarkdownInline(row.aa_start ?? 'unknown')}–${escapeMarkdownInline(row.aa_stop ?? 'unknown')}): obs_mis=${num(row.obs_mis)}, exp_mis=${num(row.exp_mis)}, obs_exp=${num(row.obs_exp)}, p_value=${num(row.p_value)}`,
+        );
+    } else lines.push('**Regional missense constraint:** Not available');
     // Mitochondrial values print as gnomAD sent them; each arm renders on its own check.
     const mito = result.mitochondrial_constraint;
     if (mito === null) {

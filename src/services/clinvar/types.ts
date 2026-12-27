@@ -50,6 +50,8 @@ export interface ClinVarRow {
 /** Filters and window for a gene-level ClinVar search. */
 export interface ClinVarFilters {
   clinicalSignificance?: string | undefined;
+  lastEvaluatedFrom?: string | undefined;
+  lastEvaluatedTo?: string | undefined;
   /** Candidate-ID page size (ESearch `retmax`). Defaults to CLINVAR_WINDOW_DEFAULT (10). */
   limit?: number | undefined;
   minReviewStars?: number | undefined;

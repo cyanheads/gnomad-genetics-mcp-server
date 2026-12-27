@@ -1,6 +1,6 @@
 /**
  * @fileoverview gnomad_dataframe_query — run a read-only SQL SELECT against a
- * canvas table staged by gnomad_list_gene_variants or gnomad_search_clinvar and
+ * canvas table staged by a variant list or ClinVar search and
  * return one page of the result. The page is cut in DuckDB: the caller's SQL is
  * registered as a view for the length of the call, which puts it through the
  * canvas gate exactly as sent, and the page reads that view under LIMIT/OFFSET,
@@ -65,11 +65,11 @@ const widthSql = (view: string, offset: number) =>
 const gnomadDataframeQueryDef = tool('gnomad_dataframe_query', {
   title: 'gnomad-genetics-mcp-server: dataframe query',
   description:
-    'Run a read-only SQL SELECT against a canvas table staged by gnomad_list_gene_variants (table gene_variants) or gnomad_search_clinvar (table clinvar_variants) and return one page of the result. Use the canvas_id and table_name those tools returned to rank by allele frequency, group by consequence class, count loss-of-function variants, or filter the full set the inline preview only sampled. A page holds up to limit rows and ends before a row that would take its row JSON past 4,000,000 characters (the page character ceiling); continue from next_offset until it is null. Each page re-runs the SQL, so stable paging needs an ORDER BY over a unique key (such as variant_id) and an unchanged table. Paging reaches the server row cap: above it total is null and later rows are reachable only by filtering or aggregating in SQL. BIGINT values, such as the staged ac and an counts and COUNT(*), arrive as JSON strings to keep their precision; CAST(col AS INTEGER) returns a number. SELECT statements only — writes, DDL, and file/HTTP table functions are rejected by the canvas gate. Call gnomad_dataframe_describe first to discover staged table and column names.',
+    'Run a read-only SQL SELECT against a canvas table staged by gnomad_list_gene_variants (table gene_variants), gnomad_list_structural_variants (structural_variants, with end_pos for end), gnomad_get_mitochondrial_variants (mitochondrial_variants) or gnomad_search_clinvar (clinvar_variants) and return one page of the result. Use the canvas_id and table_name those tools returned to rank by allele frequency, group by consequence class, count loss-of-function variants, or filter the full set the inline preview only sampled. A page holds up to limit rows and ends before a row that would take its row JSON past 4,000,000 characters (the page character ceiling); continue from next_offset until it is null. Each page re-runs the SQL, so stable paging needs an ORDER BY over a unique key (such as variant_id) and an unchanged table. Paging reaches the server row cap: above it total is null and later rows are reachable only by filtering or aggregating in SQL. BIGINT values, such as the staged ac and an counts and COUNT(*), arrive as JSON strings to keep their precision; CAST(col AS INTEGER) returns a number. SELECT statements only — writes, DDL, and file/HTTP table functions are rejected by the canvas gate. Call gnomad_dataframe_describe first to discover staged table and column names.',
   annotations: { readOnlyHint: true, openWorldHint: false, idempotentHint: true },
   input: z.object({
     canvas_id: CanvasIdSchema.describe(
-      'Canvas ID returned by gnomad_list_gene_variants or gnomad_search_clinvar.',
+      'Canvas ID returned by a gene, structural, mitochondrial or ClinVar list.',
     ),
     sql: z
       .string()

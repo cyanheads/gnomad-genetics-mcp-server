@@ -355,7 +355,8 @@ describe('upstream call deadlines', () => {
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
       const operation = /query (\w+)/.exec(JSON.parse(String(init?.body)).query)?.[1] ?? '';
       starts.push([operation, Date.now() - startedAt]);
-      if (operation === 'GnomadLiftover') return pending(init?.signal);
+      if (operation === 'GnomadLiftover' || operation === 'GnomadAbsent')
+        return pending(init?.signal);
       await new Promise((resolve) => setTimeout(resolve, 20_000));
       return new Response(
         JSON.stringify({
@@ -377,9 +378,10 @@ describe('upstream call deadlines', () => {
     expect(starts).toEqual([
       ['GnomadVariant', 0],
       ['GnomadLiftover', 20_000],
+      ['GnomadAbsent', 20_000],
     ]);
     await vi.advanceTimersByTimeAsync(60_000);
-    expect(starts).toHaveLength(2);
+    expect(starts).toHaveLength(3);
     await call;
   });
 
@@ -391,7 +393,8 @@ describe('upstream call deadlines', () => {
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
       const operation = /query (\w+)/.exec(JSON.parse(String(init?.body)).query)?.[1] ?? '';
       starts.push([operation, Date.now() - startedAt]);
-      if (operation === 'GnomadLiftover') return pending(init?.signal);
+      if (operation === 'GnomadLiftover' || operation === 'GnomadAbsent')
+        return pending(init?.signal);
       await new Promise((resolve) => setTimeout(resolve, 20_000));
       return new Response(
         JSON.stringify({
@@ -416,6 +419,7 @@ describe('upstream call deadlines', () => {
     expect(starts).toEqual([
       ['GnomadVariant', 0],
       ['GnomadLiftover', 20_000],
+      ['GnomadAbsent', 20_000],
     ]);
     await read;
   });

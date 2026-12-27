@@ -215,13 +215,14 @@ describe('in-silico predictor value fuzz', () => {
           }),
         ),
     );
-    const svc = new GnomadService(getServerConfig());
-
-    const result = await svc.getVariant(
-      '1-100-A-T',
-      svc.resolveDatasetContext('gnomad_r3'),
-      createMockContext(),
+    initGnomadService({} as never, {} as never);
+    const output = await gnomadGetVariant.handler(
+      gnomadGetVariant.input.parse({ variants: ['1-100-A-T'], dataset: 'gnomad_r3' }),
+      createMockContext({ errors: gnomadGetVariant.errors }),
     );
+    expect(output.failed).toEqual([]);
+    const [result] = output.found;
+    expect(result?.gene_flags).toBeNull();
 
     expect(result?.in_silico).toHaveLength(raws.length);
     for (const [index, predictor] of (result?.in_silico ?? []).entries()) {

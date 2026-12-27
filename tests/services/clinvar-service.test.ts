@@ -376,15 +376,19 @@ const TIMING_SHAPES = (
 );
 
 describe('linear-time significance post-filter (#67)', () => {
-  it.each(TIMING_SHAPES)('%s stays linear from 5k to 320k characters', (_label, term, make) => {
-    const { pattern } = significanceMatch(term);
-    const base = perCallMicros(pattern, make(5_000));
-    let last = base;
-    for (let length = 10_000; length <= 320_000; length *= 2) {
-      last = perCallMicros(pattern, make(length));
-      // Linear growth over the full 64× span is ~64×; quadratic passes 256× by 80k.
-      expect(last / base, `${length} characters`).toBeLessThan(256);
-    }
-    expect(last).toBeLessThan(20_000);
-  });
+  it.each(TIMING_SHAPES)(
+    '%s stays linear from 5k to 320k characters',
+    (_label, term, make) => {
+      const { pattern } = significanceMatch(term);
+      const base = perCallMicros(pattern, make(5_000));
+      let last = base;
+      for (let length = 10_000; length <= 320_000; length *= 2) {
+        last = perCallMicros(pattern, make(length));
+        // Linear growth over the full 64× span is ~64×; quadratic passes 256× by 80k.
+        expect(last / base, `${length} characters`).toBeLessThan(256);
+      }
+      expect(last).toBeLessThan(20_000);
+    },
+    0,
+  );
 });

@@ -155,15 +155,17 @@ describe('variant identifier normalization', () => {
     }));
     initGnomadService({} as never, {} as never);
 
-    await gnomadGetVariant.handler(
+    const result = await gnomadGetVariant.handler(
       gnomadGetVariant.input.parse({ variants: ['chr1-55051215-g-ga', 'CHR1-55051215-G-GA'] }),
       createMockContext({ errors: gnomadGetVariant.errors }),
     );
-
-    expect(requests.map((request) => request.variables.variantId)).toEqual([
+    expect(result.found.map((row) => row.variant_id)).toEqual([
       '1-55051215-G-GA',
       '1-55051215-G-GA',
     ]);
+
+    // Two spellings share one lookup. Both occurrences retain a result.
+    expect(requests.map((request) => request.variables.variantId)).toEqual(['1-55051215-G-GA']);
   });
 });
 
@@ -595,8 +597,13 @@ describe('ClinVar attribution by request', () => {
     expect(result?.ac).toBeGreaterThan(0);
     expect(operations()).toEqual(['GnomadVariant', 'GnomadVariantOnly', 'GnomadClinvar']);
     expect(requests.map((request) => request.variables)).toEqual([
-      { variantId: LIVE_ID, dataset: 'gnomad_r4', referenceGenome: 'GRCh38' },
-      { variantId: LIVE_ID, dataset: 'gnomad_r4' },
+      {
+        subpopulations: false,
+        variantId: LIVE_ID,
+        dataset: 'gnomad_r4',
+        referenceGenome: 'GRCh38',
+      },
+      { subpopulations: false, variantId: LIVE_ID, dataset: 'gnomad_r4' },
       { variantId: LIVE_ID, referenceGenome: 'GRCh38' },
     ]);
   });
@@ -794,7 +801,7 @@ describe('coordinate-ID absence', () => {
   });
 
   // https://github.com/cyanheads/gnomad-genetics-mcp-server/issues/25
-  it('gives an absent coordinate ID the same failed[] item as an absent rsID, in input order', async () => {
+  it('distinguishes absent coordinate IDs and rsIDs in input order', async () => {
     const { requests } = fakeGraphql(({ query, variables }) => {
       if (query.includes('GnomadLiftover')) return { data: { l0: [], l1: [] } };
       if (query.includes('GnomadVariantByRsid')) {
@@ -829,7 +836,15 @@ describe('coordinate-ID absence', () => {
     expect(coordinate?.error).toMatch(/^Not found in gnomad_r4\./);
     expect(rsid?.error).toBe(coordinate?.error);
     expect(second?.error).toBe(coordinate?.error);
-    // Four lookups, then one liftover request for the two absent coordinate IDs (#58).
-    expect(requests).toHaveLength(5);
+    expect(result.failed.map((item) => item.reason)).toEqual([
+      'variant_not_found',
+      'rsid_not_found',
+      'variant_not_found',
+    ]);
+    expect(
+      requests.filter((r) => r.query.includes('GnomadAbsent')).map((r) => r.variables.chrom),
+    ).toEqual(['1', '2']);
+    // Four lookups, one liftover and two coordinate-only depth checks.
+    expect(requests).toHaveLength(7);
   });
 });

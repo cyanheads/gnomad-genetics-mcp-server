@@ -142,7 +142,7 @@ export function fakeFafVariants({ clinvarFails = false } = {}): GraphqlRequest[]
       return Response.json(
         clinvarFails
           ? { errors: CLINVAR_ERRORS, data: { variant, clinvar_variant: null } }
-          : { data: { variant, clinvar_variant: null } },
+          : { data: { variant, clinvar_variant: null, liftover: [] } },
       );
     }
     if (operation === 'GnomadVariantOnly') return Response.json({ data: { variant } });

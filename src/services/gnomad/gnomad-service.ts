@@ -29,8 +29,10 @@ import {
 } from '@/services/upstream-error.js';
 import { upstreamUserAgent } from '@/services/upstream-user-agent.js';
 import { normalizeIdentifier } from './identifier-normalization.js';
+import { listClinvar } from './list-clinvar.js';
+import { mitochondrialUnsupported } from './mitochondrial-unsupported.js';
 import {
-  CLINVAR_BY_VARIANT_ID_QUERY,
+  clinvarQuery,
   GENE_CLINVAR_VARIANT_IDS_QUERY,
   GENE_CONSTRAINT_BY_ID_QUERY,
   GENE_CONSTRAINT_BY_SYMBOL_QUERY,
@@ -43,12 +45,14 @@ import {
   VARIANT_COOCCURRENCE_QUERY,
   VARIANT_LIST_QUERIES,
   VARIANT_ONLY_QUERY,
-  VARIANT_QUERY,
   VARIANT_SEARCH_QUERY,
+  variantQuery,
 } from './queries.js';
+import { regionalConstraint } from './regional-constraint.js';
 import {
   type AnnotatedGeneVariantRow,
   type CallsetRecord,
+  type ClinVarAnnotation,
   type ConsequenceClass,
   type ConstraintRelease,
   type CooccurrenceCounts,
@@ -79,6 +83,7 @@ import {
   streamVariantList,
   type VariantListFeatureMeta,
 } from './variant-list-stream.js';
+import { appendSubpopulations, sexCounts } from './variant-populations.js';
 
 /** Effective dataset, its parent release, and its build, after derivation and coherence validation. */
 export interface DatasetContext {
@@ -97,7 +102,7 @@ const NUCLEAR_CHROMOSOMES: ReadonlySet<string> = new Set([
   'X',
   'Y',
 ]);
-/** gnomAD serves mitochondrial variants and coverage through separate fields this server does not query. */
+/** The nuclear variant and coverage fields do not serve mitochondrial targets. */
 const MITOCHONDRIAL_CHROMOSOMES: ReadonlySet<string> = new Set(['M', 'MT']);
 const MITOCHONDRIAL_VARIANT_ID = /^(?:chr)?mt?-/i;
 const REGION_SHAPE = /^(?:chr)?([0-9A-Z]+)-(\d+)-(\d+)$/i;
@@ -287,13 +292,6 @@ const CONSTRAINT_RELEASE = {
   exac: 'ExAC r0.3',
 } as const satisfies Record<ParentDataset, ConstraintRelease>;
 
-function mitochondrialUnsupported(subject: string): McpError {
-  return validationError(
-    `${subject} is on the mitochondrial chromosome. gnomAD models mitochondrial variants and coverage separately (heteroplasmy rather than genotype counts), and this server serves nuclear chromosomes 1–22, X, and Y only.`,
-    { reason: 'mitochondrial_unsupported', retryable: false },
-  );
-}
-
 /**
  * gnomAD resolves a mitochondrial gene or transcript but answers its nuclear
  * `variants` and `coverage` fields with nothing, so the chromosome is only
@@ -340,7 +338,10 @@ function invalidRegion(message: string): McpError {
  * optional case-insensitive chr prefix and any-case X/Y, and returns the
  * canonical token gnomAD expects.
  */
-function parseRegion(value: string): { chrom: string; start: number; stop: number } {
+export function parseRegion(
+  value: string,
+  maxSpan = MAX_REGION_SPAN,
+): { chrom: string; start: number; stop: number } {
   const match = REGION_SHAPE.exec(value);
   if (!match) {
     throw invalidRegion(
@@ -368,9 +369,9 @@ function parseRegion(value: string): { chrom: string; start: number; stop: numbe
     );
   }
   const span = stop - start;
-  if (span >= MAX_REGION_SPAN) {
+  if (span >= maxSpan) {
     throw validationError(
-      `Region "${value}" spans ${span.toLocaleString('en-US')} bp (stop − start); gnomAD serves region queries spanning less than 2,500,000 bp.`,
+      `Region "${value}" spans ${span.toLocaleString('en-US')} bp (stop − start); this tool serves region queries spanning less than ${maxSpan.toLocaleString('en-US')} bp.`,
       { reason: 'region_too_large', retryable: false },
     );
   }
@@ -441,12 +442,28 @@ const RawSeqData = z
 
 /**
  * gnomAD's joint exome + genome record: null outside gnomad_r4, and no `af`
- * field; its `filters` are never selected. Its AN spans every callable sample
+ * field. Its filters describe disagreement, separately from callset QC.
+ * Its AN spans every callable sample
  * in both callsets, including a callset that does not carry the variant. Read
  * as absent when a payload omits it, which takes the same callset-sum path as
  * null.
  */
-const RawJointData = RawSeqData.unwrap().omit({ af: true, filters: true }).nullish();
+const RawJointData = RawSeqData.unwrap()
+  .omit({ af: true })
+  .extend({
+    freq_comparison_stats: z
+      .object({
+        stat_union: z
+          .object({
+            p_value: z.number().nullish(),
+            stat_test_name: z.string().nullish(),
+            gen_ancs: z.array(z.string()).nullish(),
+          })
+          .nullish(),
+      })
+      .nullish(),
+  })
+  .nullish();
 
 const RawCoverageBin = z.object({
   pos: z.number().nullable(),
@@ -485,8 +502,24 @@ const RawVariant = z
     rsids: z.array(z.string()).nullable(),
     flags: z.array(z.string()).nullable(),
     exome: RawSeqData,
-    genome: RawSeqData,
+    genome: RawSeqData.unwrap()
+      .extend({
+        local_ancestry_populations: z
+          .array(RawPopulation.pick({ id: true, ac: true, an: true }))
+          .nullish(),
+      })
+      .nullable(),
     joint: RawJointData,
+    multi_nucleotide_variants: z
+      .array(
+        z.object({
+          combined_variant_id: z.string(),
+          changes_amino_acids: z.boolean().nullable(),
+          n_individuals: z.number().nullable(),
+          other_constituent_snvs: z.array(z.string()),
+        }),
+      )
+      .nullish(),
     /**
      * gnomAD types gene_id and transcript_id non-null. gene_id and the fields
      * after major_consequence read as absent on a reply to a document that
@@ -537,17 +570,20 @@ const RawClinVar = z
     review_status: z.string().nullable(),
     gold_stars: z.number().nullable(),
     clinvar_variation_id: z.string().nullable(),
+    last_evaluated: z.string().nullish(),
   })
   .nullable();
 
-const VariantResponse = z.object({
-  variant: RawVariant,
+const VariantJoins = z.object({
   clinvar_variant: RawClinVar,
+  meta: z.object({ clinvar_release_date: z.string().nullish() }).nullish(),
+  // Validate the optional lift separately so a bad row cannot discard either other root.
+  liftover: z.unknown().optional(),
 });
+const VariantResponse = VariantJoins.extend({ variant: RawVariant });
 
 /** A reply to a document whose only root is `variant` (by variantId or by rsid). */
 const VariantRootResponse = z.object({ variant: RawVariant });
-const ClinVarOnlyResponse = z.object({ clinvar_variant: RawClinVar });
 const VariantSearchResponse = z.object({
   variant_search: z.array(z.object({ variant_id: z.string() })),
 });
@@ -652,6 +688,10 @@ const ConstraintResponse = z.object({
     .object({
       gene_id: z.string(),
       symbol: z.string(),
+      flags: z.array(z.string()).nullish(),
+      canonical_transcript_id: z.string().nullish(),
+      mane_select_transcript: z.object({ ensembl_id: z.string().nullish() }).nullish(),
+      gnomad_v2_regional_missense_constraint: z.unknown().optional(),
       gnomad_constraint: z.unknown().nullable(),
       exac_constraint: z.unknown().nullable(),
       /**
@@ -677,7 +717,8 @@ function parseConstraint<T>(schema: z.ZodType<T>, raw: unknown): T | null {
   return parsed.data;
 }
 
-const RawCoverage = z
+/** Position bins returned by gnomAD's region queries. */
+export const RawCoverage = z
   .object({
     exome: z.array(RawCoverageBin).nullable().optional(),
     genome: z.array(RawCoverageBin).nullable().optional(),
@@ -687,7 +728,13 @@ const RawCoverage = z
 const RawExon = z.object({ start: z.number(), stop: z.number() });
 
 const RawFeatureCoverage = z
-  .object({ chrom: z.string(), exons: z.array(RawExon), coverage: RawCoverage })
+  .object({
+    chrom: z.string(),
+    exons: z.array(RawExon),
+    coverage: RawCoverage,
+    flags: z.array(z.string()).nullish(),
+    gene: z.object({ flags: z.array(z.string()).nullish() }).nullish(),
+  })
   .nullable()
   .optional();
 
@@ -812,7 +859,7 @@ type RawVariantTrackCoverageT = NonNullable<z.infer<typeof RawVariantTrackCovera
  * any track with at least one non-null number (including `0`) and preserving
  * partial nulls (such as `median` on gnomad_r4 and gnomad_r4_non_ukb).
  */
-function normalizeVariantTrackCoverage(
+export function normalizeVariantTrackCoverage(
   raw: RawVariantTrackCoverageT | null | undefined,
 ): VariantTrackCoverage | null {
   if (!raw) return null;
@@ -935,6 +982,8 @@ interface GraphqlOptions {
   absentRoot?: string;
   /** Absolute epoch deadline shared across chained requests. */
   deadline: number;
+  /** Optional annotations can forgo retries to leave time for the primary lookup. */
+  maxRetries?: number;
   /**
    * Marks an operation whose target gnomAD can refuse as a bad or oversized
    * region (the variant-list and coverage queries), so those HTTP 500 messages
@@ -958,8 +1007,40 @@ type Exchange<T> = { partial: false; data: T } | { partial: true };
 
 /** A ClinVar join's outcome: the entry (null when none), or `unavailable` when the lookup failed. */
 interface ClinvarLookup {
-  clinvar: z.infer<typeof RawClinVar>;
+  clinvar: ClinVarAnnotation | null;
+  otherBuildIds: string[] | null;
   unavailable: boolean;
+}
+
+/** Found IDs are on the dataset build, the opposite direction from absent-ID hints. */
+function foundDirection(build: ReferenceGenome) {
+  return LIFTOVER_DIRECTION[LIFTOVER_DIRECTION[build].idBuild];
+}
+
+function normalizeJoins(
+  data: z.infer<typeof VariantJoins>,
+  id: string,
+  build: ReferenceGenome,
+): ClinvarLookup {
+  const { clinvar_variant: c } = data;
+  const direction = foundDirection(build);
+  const entries = LiftoverEntries.safeParse(data.liftover);
+  const otherBuildIds =
+    entries.success && entries.data.every((row) => row[direction.queried].variant_id === id)
+      ? [...new Set(entries.data.map((row) => row[direction.candidate].variant_id))]
+      : null;
+  return {
+    clinvar:
+      c && (c.clinical_significance != null || c.clinvar_variation_id != null)
+        ? {
+            ...c,
+            last_evaluated: c.last_evaluated ?? null,
+            release_date: data.meta?.clinvar_release_date ?? null,
+          }
+        : null,
+    unavailable: false,
+    otherBuildIds,
+  };
 }
 
 /** AF from counts: ac/an, or null when an is 0/absent. */
@@ -1028,9 +1109,16 @@ function accumulateGroupPopulations(
   }
 }
 
+/** The stream fills gene flags as it reads the root. An undefined release omits the join columns, null means a successful join without a release date. */
+interface ListMetadata {
+  clinvarRelease: string | null | undefined;
+  geneFlags: string[] | null;
+}
+
 /** Filters accepted by {@link GnomadService.consumeGeneVariants} and {@link GnomadService.listGeneVariants}. */
 export interface GeneVariantFilters {
   annotations?: boolean | undefined;
+  clinvar?: boolean;
   consequenceClass?: ConsequenceClass | undefined;
   lofConfidence?: LofConfidence | undefined;
   maxAf?: number | undefined;
@@ -1205,7 +1293,7 @@ export class GnomadService {
   }
 
   /** Execute a GraphQL document and return its judged `data` — see {@link exchange}. */
-  private async graphql<T>(
+  async graphql<T>(
     query: string,
     variables: Record<string, unknown>,
     schema: z.ZodType<T>,
@@ -1308,7 +1396,7 @@ export class GnomadService {
         operation,
         context: reqCtx,
         baseDelayMs: 1500,
-        maxRetries: 3,
+        maxRetries: options.maxRetries ?? 3,
         signal: ctx.signal,
         deadlineMs,
       },
@@ -1342,18 +1430,23 @@ export class GnomadService {
     idOrRsid: string,
     dsCtx: DatasetContext,
     ctx: Context,
-    { startedAt = Date.now() }: { startedAt?: number } = {},
+    {
+      startedAt = Date.now(),
+      subpopulations = false,
+    }: { startedAt?: number; subpopulations?: boolean } = {},
   ): Promise<VariantRecord | null> {
     if (MITOCHONDRIAL_VARIANT_ID.test(idOrRsid)) {
       throw mitochondrialUnsupported(`Variant "${idOrRsid}"`);
     }
     const clinvarDeadline = startedAt + UPSTREAM_CALL_BUDGET_MS;
+    // gnomAD rejects an omitted @include variable even with a document default.
+    const options = { subpopulations };
     if (RSID.test(idOrRsid)) {
       let resolved: z.infer<typeof VariantRootResponse>;
       try {
         resolved = await this.graphql(
           VARIANT_BY_RSID_QUERY,
-          { rsid: idOrRsid, dataset: dsCtx.dataset },
+          { rsid: idOrRsid, dataset: dsCtx.dataset, ...options },
           VariantRootResponse,
           'gnomad.getVariantByRsid',
           ctx,
@@ -1400,29 +1493,35 @@ export class GnomadService {
         ctx,
         clinvarDeadline,
       );
-      return this.normalizeVariant(resolved.variant, clinvar, dsCtx);
+      return this.normalizeVariant(resolved.variant, clinvar, dsCtx, subpopulations);
     }
     const combined = await this.exchange(
-      VARIANT_QUERY,
-      { variantId: idOrRsid, dataset: dsCtx.dataset, referenceGenome: dsCtx.reference_genome },
+      variantQuery(foundDirection(dsCtx.reference_genome).argument),
+      {
+        variantId: idOrRsid,
+        dataset: dsCtx.dataset,
+        referenceGenome: dsCtx.reference_genome,
+        ...options,
+      },
       VariantResponse,
       'gnomad.getVariant',
       ctx,
       { absentRoot: 'variant', partialRoot: 'variant', deadline: clinvarDeadline },
     );
     if (!combined.partial) {
-      const { variant, clinvar_variant } = combined.data;
+      const { variant } = combined.data;
       if (!variant) return null;
       this.assertVariantBuild(variant, dsCtx);
       return this.normalizeVariant(
         variant,
-        { clinvar: clinvar_variant, unavailable: false },
+        normalizeJoins(combined.data, variant.variant_id, dsCtx.reference_genome),
         dsCtx,
+        subpopulations,
       );
     }
     const { variant } = await this.graphql(
       VARIANT_ONLY_QUERY,
-      { variantId: idOrRsid, dataset: dsCtx.dataset },
+      { variantId: idOrRsid, dataset: dsCtx.dataset, ...options },
       VariantRootResponse,
       'gnomad.getVariantOnly',
       ctx,
@@ -1430,8 +1529,8 @@ export class GnomadService {
     );
     if (!variant) return null;
     this.assertVariantBuild(variant, dsCtx);
-    const clinvar = await this.lookupClinvar(idOrRsid, dsCtx, ctx, clinvarDeadline);
-    return this.normalizeVariant(variant, clinvar, dsCtx);
+    const clinvar = await this.lookupClinvar(variant.variant_id, dsCtx, ctx, clinvarDeadline);
+    return this.normalizeVariant(variant, clinvar, dsCtx, subpopulations);
   }
 
   /**
@@ -1441,7 +1540,7 @@ export class GnomadService {
    * attempt and backoff — returns `unavailable` beside the population record
    * instead of failing it. A cancelled caller still rejects.
    */
-  private async lookupClinvar(
+  async lookupClinvar(
     variantId: string,
     dsCtx: DatasetContext,
     ctx: Context,
@@ -1453,18 +1552,33 @@ export class GnomadService {
       ctx.log.warning('Skipped the ClinVar lookup: its time budget was already spent.', {
         variantId,
       });
-      return { clinvar: null, unavailable: true };
+      return { clinvar: null, unavailable: true, otherBuildIds: null };
     }
     try {
-      const data = await this.graphql(
-        CLINVAR_BY_VARIANT_ID_QUERY,
-        { variantId, referenceGenome: dsCtx.reference_genome },
-        ClinVarOnlyResponse,
+      const variables = { variantId, referenceGenome: dsCtx.reference_genome };
+      const argument = MITOCHONDRIAL_VARIANT_ID.test(variantId)
+        ? undefined
+        : foundDirection(dsCtx.reference_genome).argument;
+      const result = await this.exchange(
+        clinvarQuery(argument),
+        variables,
+        VariantJoins,
         'gnomad.getClinvar',
         ctx,
-        { deadline },
+        { deadline, partialRoot: 'clinvar_variant' },
       );
-      return { clinvar: data.clinvar_variant, unavailable: false };
+      // A pathless error on a sibling root cannot establish that ClinVar failed.
+      const data = result.partial
+        ? await this.graphql(
+            clinvarQuery(undefined, true),
+            variables,
+            VariantJoins,
+            'gnomad.getClinvar',
+            ctx,
+            { deadline },
+          )
+        : result.data;
+      return normalizeJoins(data, variantId, dsCtx.reference_genome);
     } catch (err) {
       absorbUpstreamFailure(
         err,
@@ -1472,7 +1586,7 @@ export class GnomadService {
         'ClinVar lookup failed; returning the population record without it.',
         { variantId },
       );
-      return { clinvar: null, unavailable: true };
+      return { clinvar: null, unavailable: true, otherBuildIds: null };
     }
   }
 
@@ -1578,11 +1692,14 @@ export class GnomadService {
 
   private normalizeVariant(
     v: NonNullable<z.infer<typeof RawVariant>>,
-    { clinvar, unavailable }: ClinvarLookup,
+    { clinvar, unavailable, otherBuildIds }: ClinvarLookup,
     dsCtx: DatasetContext,
+    includeSubpopulations: boolean,
   ): VariantRecord {
     const source: VariantRecord['source'] = [];
     const populations: PopulationFreq[] = [];
+    const subpopulations: NonNullable<VariantRecord['subpopulations']> = [];
+    const splits: (z.infer<typeof RawPopulation>[] | null)[] = [];
     const callsets: Record<'exome' | 'genome', CallsetRecord | null> = {
       exome: null,
       genome: null,
@@ -1604,8 +1721,17 @@ export class GnomadService {
     ] as const) {
       if (!data || data.ac == null) continue;
       source.push(src);
+      splits.push(data.populations);
+      if (includeSubpopulations)
+        appendSubpopulations(
+          subpopulations,
+          src,
+          data.populations,
+          src === 'genome' ? v.genome?.local_ancestry_populations : null,
+        );
       callsets[src] = {
         ...groupCounts(data),
+        sex_counts: sexCounts([data.populations]),
         filters: data.filters ?? null,
         faf95: fafWithheld ? null : faf95Of(data.faf95?.popmax, data.faf95?.popmax_population),
       };
@@ -1660,6 +1786,7 @@ export class GnomadService {
 
     const consequences = v.transcript_consequences ?? [];
     const tc = consequences[0];
+    const stat = joint?.freq_comparison_stats?.stat_union;
     return {
       variant_id: v.variant_id,
       rsids: v.rsids ?? [],
@@ -1670,6 +1797,19 @@ export class GnomadService {
       populations,
       joint_populations: jointPopulations,
       callsets,
+      sex_counts: sexCounts(joint?.ac != null ? [joint.populations] : splits),
+      ...(includeSubpopulations ? { subpopulations } : {}),
+      joint_filters: joint?.filters ?? null,
+      frequency_comparison:
+        stat && (stat.p_value != null || stat.stat_test_name != null || stat.gen_ancs != null)
+          ? {
+              p_value: stat.p_value ?? null,
+              test: stat.stat_test_name ?? null,
+              groups: stat.gen_ancs ?? null,
+            }
+          : null,
+      multi_nucleotide_variants: v.multi_nucleotide_variants ?? null,
+      other_build_ids: otherBuildIds,
       source,
       flags: v.flags ?? [],
       qc_status: qcStatus([callsets.exome?.filters ?? null, callsets.genome?.filters ?? null]),
@@ -1685,6 +1825,7 @@ export class GnomadService {
       lof_filter: tc?.lof_filter ?? null,
       lof_flags: tc?.lof_flags ?? null,
       primary_transcript: primaryTranscriptConsequence(consequences),
+      gene_id: tc?.gene_id ?? null,
       gene_symbol: tc?.gene_symbol ?? null,
       lof_curations: (v.lof_curations ?? []).map((curation) => ({
         gene_id: curation.gene_id,
@@ -1697,15 +1838,7 @@ export class GnomadService {
         id: p.id,
         ...parsePredictorValue(p.value),
       })),
-      clinvar:
-        clinvar && (clinvar.clinical_significance != null || clinvar.clinvar_variation_id != null)
-          ? {
-              clinical_significance: clinvar.clinical_significance,
-              review_status: clinvar.review_status,
-              gold_stars: clinvar.gold_stars,
-              clinvar_variation_id: clinvar.clinvar_variation_id,
-            }
-          : null,
+      clinvar,
       clinvar_unavailable: unavailable,
     };
   }
@@ -1730,7 +1863,7 @@ export class GnomadService {
     const byId = ENSEMBL_GENE_ID.test(gene);
     const data = await this.graphql(
       byId ? GENE_CONSTRAINT_BY_ID_QUERY : GENE_CONSTRAINT_BY_SYMBOL_QUERY,
-      { gene, referenceGenome: dsCtx.reference_genome },
+      { gene, referenceGenome: dsCtx.reference_genome, regional: dsCtx.parent === 'gnomad_r2_1' },
       ConstraintResponse,
       'gnomad.getGeneConstraint',
       ctx,
@@ -1745,7 +1878,24 @@ export class GnomadService {
       MitochondrialConstraintMetrics,
       data.gene.mitochondrial_constraint,
     );
+    const regional =
+      dsCtx.parent === 'gnomad_r2_1'
+        ? parseConstraint(
+            regionalConstraint,
+            data.gene.gnomad_v2_regional_missense_constraint ?? null,
+          )
+        : null;
+    const mane = data.gene.mane_select_transcript?.ensembl_id;
+    const transcript =
+      c && Object.values(c).some((v) => typeof v === 'number')
+        ? mane || data.gene.canonical_transcript_id || null
+        : null;
     return {
+      gene_flags: data.gene.flags ?? null,
+      transcript_id: transcript,
+      transcript_type: transcript ? (mane ? 'mane_select' : 'canonical') : null,
+      regional_missense_constraint:
+        regional && Object.values(regional).some((v) => v !== null) ? regional : null,
       gene_id: data.gene.gene_id,
       symbol: data.gene.symbol,
       dataset: dsCtx.dataset,
@@ -1791,7 +1941,7 @@ export class GnomadService {
     filters: GeneVariantFilters,
     dsCtx: DatasetContext,
     ctx: Context,
-    consumer: (rows: AsyncIterable<GeneVariantRow>) => Promise<T>,
+    consumer: (rows: AsyncIterable<GeneVariantRow>, metadata: ListMetadata) => Promise<T>,
   ): Promise<T> {
     const deadline = Date.now() + UPSTREAM_CALL_BUDGET_MS;
     const annotations = filters.annotations ?? false;
@@ -1802,6 +1952,17 @@ export class GnomadService {
       annotations,
       populations,
     });
+    // The auxiliary query must release its own slot before the primary stream starts.
+    const clinvar = filters.clinvar
+      ? await listClinvar(
+          this,
+          target.kind,
+          ENSEMBL_GENE_ID.test(target.value),
+          variables,
+          ctx,
+          deadline,
+        )
+      : null;
     const reqCtx = requestContextService.createRequestContext({
       operation: 'gnomad.listGeneVariants',
       parentContext: ctx,
@@ -1831,6 +1992,7 @@ export class GnomadService {
           });
 
           let feature: VariantListFeatureMeta = { primary: null, gene: null };
+          const metadata: ListMetadata = { geneFlags: null, clinvarRelease: clinvar?.release };
           let streamFailed = false;
           let lastStreamError: unknown;
 
@@ -1842,6 +2004,7 @@ export class GnomadService {
                 dsCtx.reference_genome,
                 (meta) => {
                   feature = meta;
+                  metadata.geneFlags = meta.flags ?? null;
                 },
               )) {
                 const row = self.normalizeListVariant(
@@ -1861,6 +2024,13 @@ export class GnomadService {
                   row.faf95_max > filters.maxFaf
                 )
                   continue;
+                if (clinvar) {
+                  const match = clinvar.rows.get(row.variant_id);
+                  row.clinvar_significance = match?.clinical_significance ?? null;
+                  row.clinvar_review_status = match?.review_status ?? null;
+                  row.clinvar_gold_stars = match?.gold_stars ?? null;
+                  row.clinvar_variation_id = match?.clinvar_variation_id ?? null;
+                }
                 yield row;
               }
             } catch (err) {
@@ -1871,7 +2041,7 @@ export class GnomadService {
           })(this);
 
           try {
-            return await consumer(matchedStream);
+            return await consumer(matchedStream, metadata);
           } catch (err) {
             if (streamFailed && err === lastStreamError) throw err;
             throw new LocalConsumerError(err);
@@ -2086,6 +2256,7 @@ export class GnomadService {
     target: GenomeTarget,
     dsCtx: DatasetContext,
     ctx: Context,
+    onGeneFlags?: (flags: string[] | null) => void,
   ): Promise<CoverageSummary[]> {
     const deadline = Date.now() + UPSTREAM_CALL_BUDGET_MS;
     const { query, variables, regionBounds } = this.buildTargetQuery(target, dsCtx, {
@@ -2098,6 +2269,7 @@ export class GnomadService {
     assertFeatureFound(target, data, dsCtx);
     const feature = data.gene ?? data.transcript;
     assertNuclearFeature(target, feature);
+    onGeneFlags?.(data.gene?.flags ?? data.transcript?.gene?.flags ?? null);
     // gnomAD answers with histogram buckets, not bases, and zero-fills every
     // bucket between its first and last record. A region is queried ±75 bp
     // around start..stop; a gene or transcript over its merged exons ±75 bp, so

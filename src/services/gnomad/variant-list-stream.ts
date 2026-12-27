@@ -15,6 +15,7 @@ import {
   sanitizeUpstreamError,
   upstreamUnavailable,
 } from '@/services/upstream-error.js';
+import { mitochondrialUnsupported } from './mitochondrial-unsupported.js';
 import type { ConsequenceTranscript, GenomeTarget, ReferenceGenome } from './types.js';
 
 const GRAPHQL_ERROR_PREFIX = 'gnomAD GraphQL error: ';
@@ -74,6 +75,7 @@ export type RawListVariantT = z.infer<typeof RawListVariant>;
 const GraphqlErrorsSchema = z.array(z.object({ message: z.string() }));
 
 const RawGeneMetadata = z.object({
+  flags: z.array(z.string()).nullish(),
   chrom: z.string(),
   gene_id: z.string().nullish(),
   symbol: z.string().nullish(),
@@ -84,11 +86,12 @@ const RawGeneMetadata = z.object({
 const RawTranscriptMetadata = z.object({
   chrom: z.string(),
   gene_id: z.string().nullish(),
-  gene: z.object({ symbol: z.string() }).nullish(),
+  gene: z.object({ symbol: z.string(), flags: z.array(z.string()).nullish() }).nullish(),
 });
 
 /** Root-level gene/transcript metadata shared by every normalized row of a target. */
 export interface VariantListFeatureMeta {
+  flags?: string[] | null;
   gene: { gene_id: string | null; gene_symbol: string | null } | null;
   primary: { id: string; kind: Exclude<ConsequenceTranscript, 'other'> } | null;
 }
@@ -134,14 +137,6 @@ function isPrimitiveDelimiter(ch: number): boolean {
   );
 }
 
-function mitochondrialUnsupported(target: GenomeTarget): McpError {
-  const subject = `${target.kind === 'transcript' ? 'Transcript' : 'Gene'} "${target.value}"`;
-  return validationError(
-    `${subject} is on the mitochondrial chromosome. gnomAD models mitochondrial variants and coverage separately (heteroplasmy rather than genotype counts), and this server serves nuclear chromosomes 1–22, X, and Y only.`,
-    { reason: 'mitochondrial_unsupported', retryable: false },
-  );
-}
-
 function resolveFeatureMeta(
   targetKind: GenomeTarget['kind'],
   rootMeta: Record<string, unknown>,
@@ -160,6 +155,7 @@ function resolveFeatureMeta(
       chrom: parsed.chrom,
       meta: {
         primary,
+        flags: parsed.flags ?? null,
         gene: { gene_id: parsed.gene_id ?? null, gene_symbol: parsed.symbol ?? null },
       },
     };
@@ -169,6 +165,7 @@ function resolveFeatureMeta(
     chrom: parsed.chrom,
     meta: {
       primary: null,
+      flags: parsed.gene?.flags ?? null,
       gene: { gene_id: parsed.gene_id ?? null, gene_symbol: parsed.gene?.symbol ?? null },
     },
   };
@@ -502,7 +499,9 @@ class VariantListScanner {
       );
     }
     if (this.isMitochondrial) {
-      throw mitochondrialUnsupported(this.target);
+      throw mitochondrialUnsupported(
+        `${this.target.kind === 'transcript' ? 'Transcript' : 'Gene'} "${this.target.value}"`,
+      );
     }
     if (!this.emittedMeta) {
       this.emittedMeta = true;
